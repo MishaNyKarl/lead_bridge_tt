@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.17.0';
+const BRIDGE_VERSION = '1.17.1';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -558,7 +558,7 @@ HTML;
     </details>
     <details><summary>Прямое подключение TikTok</summary>
       <p>Администратор сохраняет App ID и App Secret в «Настройки → Приложение TikTok». Адрес возврата указан там же. После одобрения приложения откройте «TikTok → Подключить TikTok» и подтвердите доступ к нужным рекламным кабинетам. Мост добавит все кабинеты, которые вернул TikTok. Для другого набора кабинетов нажмите «Добавить кабинеты или обновить доступ».</p>
-      <p>Выберите кабинет и нажмите «Загрузить формы». На этом этапе доступны просмотр опубликованных форм и проверка прав. Подписки на лиды и отправка статусов ещё не подключены.</p>
+      <p>Выберите кабинет и нажмите «Загрузить формы». Карточка «Последняя авторизация TikTok» хранит время, этап и доступные коды ошибки после обновления страницы. На этом этапе доступны просмотр опубликованных форм и проверка прав. Подписки на лиды и отправка статусов ещё не подключены.</p>
     </details>
   </div>
 </dialog>
@@ -605,11 +605,15 @@ function panel(): void {
         unset($_SESSION['google_connected_notice']);$notice='Google подключён. Теперь можно повторить создание или подключение таблицы.';
     }
     if(($_GET['tiktok']??'')==='finish'&&$_SERVER['REQUEST_METHOD']==='GET'){
-        try{
-            tiktokFinish();
-            $_SESSION['tiktok_flash']=['notice'=>'Доступ к кабинетам TikTok сохранён.'];
-        }catch(InvalidArgumentException $e){$_SESSION['tiktok_flash']=['error'=>$e->getMessage()];}
-        catch(Throwable $e){$_SESSION['tiktok_flash']=['error'=>'Не удалось подключить TikTok. Начните подключение заново.'];}
+        $diagnostic=null;
+        $failure='';
+        try{tiktokFinish(diagnostic:$diagnostic);}
+        catch(InvalidArgumentException $e){$failure=$e->getMessage();}
+        catch(Throwable $e){$failure='Не удалось завершить подключение TikTok.';}
+        if($auth&&$diagnostic!==null){
+            if($failure!=='')$diagnostic['error']=$failure;
+            setting('tiktok_diagnostic_'.$_SESSION['uid'],json_encode($diagnostic,JSON_THROW_ON_ERROR));
+        }elseif($failure!=='')$_SESSION['tiktok_flash']=['error'=>$failure];
         redirect('?page=tiktok');
     }
     if(($_GET['page']??'')==='tiktok'&&isset($_SESSION['tiktok_flash'])){

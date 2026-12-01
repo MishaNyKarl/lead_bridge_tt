@@ -75,3 +75,17 @@ $_SESSION['tiktok_attempt']=$attempt;
 rejects(fn()=>tiktokFinish($exchange([],'unused')),'empty grant is rejected');
 check(tiktokGrants('a',$config)===$grants,'failed reauthorization preserves previous grants');
 check(tiktokCallbackUrl()==='https://bridge.example.com/?tiktok=callback','callback uses configured bridge origin');
+
+$_SESSION['tiktok_attempt']=$attempt;
+$diagnostic=null;
+$reportId='20261201230544567890abcdef';
+try{
+    tiktokFinish(fn()=>['code'=>200,'error'=>'','body'=>json_encode([
+        'code'=>40002,'request_id'=>$reportId,'message'=>'Invalid auth_code: provider-code, TEST_APP_SECRET'
+    ])],$diagnostic);
+    check(false,'TikTok parameter error rejected');
+}catch(InvalidArgumentException $e){
+    check($e->getMessage()==='TikTok отклонил параметры запроса. TikTok упомянул параметр auth_code.','only the recognized parameter is reported');
+}
+check($diagnostic['http']===200&&$diagnostic['code']===40002&&$diagnostic['request_id']===$reportId,'safe provider diagnostics retained');
+check(!str_contains(json_encode($diagnostic),'provider-code')&&!str_contains(json_encode($diagnostic),'TEST_APP_SECRET'),'no authorization credentials in diagnostic');

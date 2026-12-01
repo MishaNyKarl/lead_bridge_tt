@@ -21,14 +21,31 @@ function tiktokGrants(string $owner,array $config): array {
     $data=unseal($stored);
     return $data['app_id']===($config['app_id']??null)?$data['grants']:[];
 }
-function tiktokCall(string $url,?array $body,array $headers,?callable $http=null): array {
+function tiktokCall(string $url,?array $body,array $headers,?callable $http=null,?array &$diagnostic=null): array {
     if($body!==null)$headers[]='Content-Type: application/json';
     $r=($http??'httpRequest')($url,$body===null?null:json_encode($body,JSON_THROW_ON_ERROR),$headers);
     $data=json_decode($r['body'],true,512,JSON_BIGINT_AS_STRING);
     if($r['error']||$r['code']<200||$r['code']>=300||($data['code']??null)!==0||!is_array($data['data']??null)){
         $providerCode=$data['code']??null;
-        $suffix=is_int($providerCode)&&$providerCode!==0?' (код TikTok '.$providerCode.')':'';
-        throw new InvalidArgumentException('TikTok не подтвердил запрос'.$suffix.'. Проверьте разрешения приложения и рекламного кабинета.');
+        $requestId=$data['request_id']??null;
+        $detail='TikTok не подтвердил запрос.';
+        if($r['error'])$detail='Сетевой сбой при обращении к TikTok.';
+        elseif($providerCode===40002){
+            $detail='TikTok отклонил параметры запроса.';
+            // Use known parameter names only. Provider messages may echo credentials.
+            $message=$data['message']??null;
+            if(is_string($message)&&preg_match('/\b(auth_code|app_id|secret|is_long_term|return_advertiser_ids|advertiser_id|business_type|page_size)\b/i',$message,$match)){
+                $detail.=' TikTok упомянул параметр '.strtolower($match[1]).'.';
+            }
+        }
+        if($diagnostic===null&&is_int($providerCode)&&$providerCode!==0)$detail.=' Код TikTok '.$providerCode.'.';
+        if($diagnostic!==null){
+            $diagnostic['http']=$r['code'];
+            $diagnostic['code']=is_int($providerCode)&&$providerCode!==0?$providerCode:null;
+            $diagnostic['request_id']=is_string($requestId)&&preg_match('/^[a-f0-9]{16,64}$/Di',$requestId)
+                &&!in_array($requestId,$body??[],true)?$requestId:null;
+        }
+        throw new InvalidArgumentException($detail);
     }
     return $data['data'];
 }
@@ -54,7 +71,7 @@ function tiktokLanding(): never {
     }
     tiktokHandoff('?'.http_build_query($args),'Продолжить в Lead Bridge');
 }
-function tiktokFinish(?callable $http=null): void {
+function tiktokFinish(?callable $http=null,?array &$diagnostic=null): void {
     $user=requireUser();
     $attempt=$_SESSION['tiktok_attempt']??[];
     $state=$_GET['state']??null;
@@ -62,16 +79,19 @@ function tiktokFinish(?callable $http=null): void {
         throw new InvalidArgumentException('Подключение TikTok истекло. Начните заново.');
     }
     unset($_SESSION['tiktok_attempt']);
+    $diagnostic=['at'=>gmdate('c'),'stage'=>'Возврат из TikTok'];
     if(!empty($user['sso_migration']))throw new InvalidArgumentException('Сначала свяжите аккаунт с OpsVault');
     $config=tiktokConfig();
     if(($config['revision']??null)!==$attempt['revision'])throw new InvalidArgumentException('Настройки приложения изменились. Начните подключение заново.');
     if(isset($_GET['error'])||!is_string($_GET['auth_code']??null)||$_GET['auth_code']===''){
         throw new InvalidArgumentException('TikTok не предоставил код авторизации. Начните подключение заново.');
     }
+    $diagnostic['stage']='Обмен кода на токен';
     $data=tiktokCall(TIKTOK_API.'/v2.0/oauth2/access_token/',[
         'app_id'=>$config['app_id'],'secret'=>$config['secret'],'auth_code'=>required($_GET,'auth_code',4096),
         'is_long_term'=>true,'return_advertiser_ids'=>true
-    ],[],$http);
+    ],[],$http,$diagnostic);
+    $diagnostic['stage']='Проверка кабинетов в ответе TikTok';
     $token=$data['access_token']??null;
     $ids=$data['advertiser_ids']??null;
     if(!is_string($token)||preg_match('/^[!-~]{1,4096}$/D',$token)!==1||!is_array($ids)||!array_is_list($ids)){
@@ -80,6 +100,7 @@ function tiktokFinish(?callable $http=null): void {
     foreach($ids as $id)if(!tiktokId($id))throw new InvalidArgumentException('TikTok вернул некорректный ID кабинета.');
     $ids=array_values(array_unique($ids,SORT_STRING));
     if(!$ids)throw new InvalidArgumentException('TikTok не предоставил доступ к рекламным кабинетам.');
+    $diagnostic['stage']='Сохранение доступа';
     tiktokSchema();
     opsRecheck();
     db()->exec('BEGIN IMMEDIATE');
@@ -97,10 +118,25 @@ function tiktokFinish(?callable $http=null): void {
         ]);
         audit('tiktok_connect');
         db()->exec('COMMIT');
+        $diagnostic['accounts']=count($ids);
     }catch(Throwable $e){
         db()->exec('ROLLBACK');
         throw $e;
     }
+}
+function tiktokShowDiagnostic(string $owner): void {
+    $record=json_decode(setting('tiktok_diagnostic_'.$owner),true);
+    if(!is_array($record))return;
+    echo '<div class="card"><h2>Последняя авторизация TikTok</h2>';
+    echo '<p>'.h(displayDate($record['at'])).' · '.h($record['stage']).'</p>';
+    if(isset($record['accounts']))echo '<p>Доступ сохранён. Кабинетов в ответе: '.h($record['accounts']).'</p>';
+    else echo '<p class="error" role="alert">'.h($record['error']).'</p>';
+    $details=[];
+    if(!empty($record['http']))$details[]='HTTP '.$record['http'];
+    if(isset($record['code']))$details[]='Код TikTok '.$record['code'];
+    if(isset($record['request_id']))$details[]='Request ID '.$record['request_id'];
+    if($details)echo '<p style="overflow-wrap:anywhere">'.h(implode(' · ',$details)).'</p>';
+    echo '</div>';
 }
 function tiktokForms(array $grants,string $id,int $page,?callable $http=null): array {
     foreach($grants as $grant){
@@ -155,6 +191,7 @@ function tiktokSettings(): void {
 }
 function tiktokPage(): void {
     $user=requireUser();
+    tiktokShowDiagnostic($user['id']);
     $config=tiktokConfig();
     echo '<div class="card"><h2>Подключение TikTok</h2>';
     if(!$config){

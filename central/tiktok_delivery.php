@@ -32,6 +32,7 @@ function tiktokDeliveryProbeLog(array $server,string $handler,string $result,arr
     foreach($knownFields as $field){
         if(array_key_exists($field,$packet))$diagnostic['field_types'][$field]=gettype($packet[$field]);
     }
+    if($packet)$diagnostic['identifier_fields']=array_keys(tiktokIntakeContext($packet));
     error_log('Lead Bridge TikTok ingress '.json_encode($diagnostic,JSON_THROW_ON_ERROR));
 }
 function tiktokDeliveryContext(array $payload): array {
@@ -141,7 +142,8 @@ function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
 function tiktokDeliveryEndpoint(): never {
     if($_SERVER['REQUEST_METHOD']!=='POST')jsonReply(['status'=>'method_not_allowed'],405);
     $config=tiktokConfig();
-    if(!tiktokDeliveryEnabled($config))jsonReply(['status'=>'disabled'],404);
+    if(!$config)jsonReply(['status'=>'disabled'],404);
+    $probe=tiktokDeliveryEnabled($config);
     $body=file_get_contents('php://input',false,null,0,65537);
     if($body===false||strlen($body)>65536){
         tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_size');
@@ -154,18 +156,26 @@ function tiktokDeliveryEndpoint(): never {
             tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_notification');
             jsonReply(['status'=>'invalid_event'],400);
         }
-        if(!tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'])){
-            tiktokDeliveryProbeLog($_SERVER,'tiktok','unmatched_notification',$packet);
-            jsonReply(['status'=>'test_lead_not_matched'],503);
+        if($probe&&tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'])){
+            tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched',$packet);
+            jsonReply(['status'=>'ok']);
         }
-        tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched');
-        jsonReply(['status'=>'ok']);
+        $accepted=tiktokIntakeHint($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID']);
+        if($accepted===true)jsonReply(['status'=>'ok']);
+        tiktokDeliveryProbeLog($_SERVER,'tiktok','unmatched_notification',$packet);
+        jsonReply(['status'=>'notification_not_queued'],503);
     }
     if($signature!=='verified'){
         tiktokDeliveryProbeLog($_SERVER,'tiktok',$signature);
         jsonReply(['status'=>'invalid_signature'],401);
     }
-    try{tiktokDeliveryRecord($config['app_id'],$body,$_SERVER['HTTP_X_TT_LOGID']??'');}
+    try {
+        $accepted=tiktokIntakeHint($config['app_id'],tiktokDeliveryPacket($body),$_SERVER['HTTP_X_TT_LOGID']??'');
+        if($accepted===true)jsonReply(['status'=>'ok']);
+        if($accepted===false)jsonReply(['status'=>'notification_not_queued'],503);
+        if(!$probe)jsonReply(['status'=>'no_matching_source'],404);
+        tiktokDeliveryRecord($config['app_id'],$body,$_SERVER['HTTP_X_TT_LOGID']??'');
+    }
     catch(InvalidArgumentException|JsonException $e){
         tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_event');
         jsonReply(['status'=>'invalid_event'],400);

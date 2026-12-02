@@ -355,3 +355,80 @@ $boundBefore=tiktokBindings('a','1234');
 tiktokPreviewMutation('a',$config,$b,$formId,$claim['lead_id'],'route-first',$previewHttp);
 check($previewCalls===2&&tiktokBindings('a','1234')===$boundBefore,'manual preview checks the selected route without changing bindings');
 check(sql('SELECT count(*) FROM leads')->fetchColumn()===$beforePreview,'both preview paths leave the dispatch queue alone');
+
+$sourceForm='9223372036854775960';
+$sourceInput=['advertiser'=>$b,'form'=>$sourceForm,'library'=>'','route'=>'route-first','name_field'=>'name','phone_field'=>'mobile'];
+$sourceFields=static function($url,$body,$headers)use($sourceForm){
+    check(str_contains($url,'/lead/field/get/')&&$body===null&&$headers===['Access-Token: token-two'],'source preparation checks the exact authorized form');
+    return reply(['meta_data'=>['page_id'=>$sourceForm,'page_name'=>'Fixture production form'],'fields'=>['name','mobile']]);
+};
+rejects(fn()=>tiktokIntakeSave($config,'b',$grants,$sourceInput,$sourceFields),'buyer cannot prepare a source for another owner’s route');
+rejects(fn()=>tiktokIntakeSave($config,'a',$grants,array_replace($sourceInput,['form'=>$formId]),$sourceFields),'isolated diagnostic form cannot become a working source');
+tiktokIntakeSave($config,'a',$grants,$sourceInput,$sourceFields);
+$sourceId=(int)sql('SELECT id FROM tiktok_sources')->fetchColumn();
+$workingLead='9223372036854775961';
+$workingHint=['leadPayload'=>json_encode(['advertiserId'=>$b,'formId'=>$sourceForm,'leadId'=>$workingLead],JSON_THROW_ON_ERROR),'phone_number'=>'untrusted'];
+check(tiktokIntakeHint('1234',$workingHint)===null,'prepared source cannot accept notifications');
+$subscriptionId='9223372036854775962';
+$subscribeCalls=0;
+$subscribe=static function($url,$body,$headers)use($b,$sourceForm,$subscriptionId,&$subscribeCalls){
+    $subscribeCalls++;
+    $data=json_decode($body,true,16,JSON_THROW_ON_ERROR);
+    check(str_ends_with($url,'/subscription/subscribe/')&&$data['subscription_detail']['advertiser_id']===$b
+        &&$data['subscription_detail']['page_id']===$sourceForm,'activation subscribes just the selected advertiser and form');
+    return reply(['subscription_id'=>$subscriptionId]);
+};
+rejects(fn()=>tiktokIntakeEnable($config,'b',$sourceId,$subscribe),'another buyer cannot activate this source');
+tiktokIntakeEnable($config,'a',$sourceId,$subscribe);
+check($subscribeCalls===1&&tiktokIntakeSource($config,'a',$sourceId)['state']==='active','a confirmed subscription enables intake');
+check(tiktokIntakeHint('1234',$workingHint)===true&&tiktokIntakeHint('1234',$workingHint)===true
+    &&(int)sql('SELECT COUNT(*) FROM tiktok_inbox')->fetchColumn()===1,'webhook deduplicates hints before API reads');
+$readCalls=0;
+$workingRead=static function($url,$body,$headers)use($b,$sourceForm,$workingLead,&$readCalls){
+    $readCalls++;
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    check(str_contains($url,'/v1.3/lead/get/')&&$query['advertiser_id']===$b&&$query['page_id']===$sourceForm
+        &&$query['lead_id']===$workingLead&&$body===null&&$headers===['Access-Token: token-two'],'intake reads exact lead using the buyer grant');
+    return reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$workingLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
+        'lead_data'=>'{"name":"Fixture","mobile":"+12025550123"}']);
+};
+tiktokIntakeTick($workingRead);
+tiktokIntakeTick($workingRead);
+$workingRow=sql('SELECT payload,state FROM leads WHERE external_id=?',[$workingLead])->fetch();
+check($readCalls===1&&$workingRow['state']==='queued'&&unseal($workingRow['payload'])['phone']==='+12025550123',
+    'intake enqueues only authenticated form answers');
+check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$claim['lead_id']])===true,'existing Sheets-compatible ID can be received');
+tiktokIntakeTick($workingRead);
+check($readCalls===1&&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$claim['lead_id']])->fetchColumn()==='duplicate','existing owner lead is deduplicated across sources');
+sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
+$mismatchLead='9223372036854775963';
+check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$mismatchLead])===true,'paused source keeps incoming hints');
+tiktokIntakeTick($workingRead);
+check($readCalls===1,'paused source does not read or enqueue');
+tiktokIntakeEnable($config,'a',$sourceId,$subscribe);
+check($subscribeCalls===1,'resume reuses the saved subscription');
+tiktokIntakeTick(fn()=>reply(['meta_data'=>['page_id'=>$formId,'lead_id'=>$mismatchLead],'lead_data'=>['mobile'=>'+12025550123']]));
+check(!sql('SELECT 1 FROM leads WHERE external_id=?',[$mismatchLead])->fetchColumn()
+    &&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$mismatchLead])->fetchColumn()==='review','unconfirmed form goes to review');
+$source=tiktokIntakeSource($config,'a',$sourceId);
+rejects(fn()=>tiktokIntakePayload($source,$workingLead,[
+    'meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$workingLead,'ad_id'=>'0','create_time'=>gmdate('Y-m-d H:i:s')],
+    'lead_data'=>['mobile'=>'+12025550123']
+]),'mock payload cannot create a lead on a working source');
+rejects(fn()=>tiktokIntakePayload($source,$workingLead,[
+    'meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$workingLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s',time()-3600)],
+    'lead_data'=>['mobile'=>'+12025550123']
+]),'intake rejects leads created before source activation');
+$shared=array_replace($source,['library'=>$library]);
+$sharedHttp=static function($url,$body,$headers)use($shared,$workingLead){
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    if(str_contains($url,'/lead/get/')){
+        check($query['library_id']===$shared['library']&&!isset($query['advertiser_id']),'shared form leads are read in their library scope');
+        return reply(['meta_data'=>['page_id'=>$shared['form'],'lead_id'=>$workingLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
+            'lead_data'=>['mobile'=>'+12025550123']]);
+    }
+    check(str_contains($url,'/ad/get/')&&$query['advertiser_id']===$shared['advertiser'],'shared form verifies destination cabinet with scoped ad read');
+    return reply(['list'=>[['ad_id'=>'31']]]);
+};
+$sharedDiag=[];
+check(tiktokIntakeRead($shared,$workingLead,'token-two',$sharedHttp,$sharedDiag)['advertiser_id']===$b,'shared lead resolves only after its ad is verified');

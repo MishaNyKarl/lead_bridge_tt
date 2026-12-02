@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.18.9';
+const BRIDGE_VERSION = '1.19.0';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -76,6 +76,7 @@ require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
 require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
 require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__
 require_once __DIR__.'/tiktok_preview.php'; // __TIKTOK_PREVIEW_MODULE__
+require_once __DIR__.'/tiktok_intake.php'; // __TIKTOK_INTAKE_MODULE__
 function clean(mixed $v,int $max=250): string { if (!is_string($v)||strlen($v)>$max||preg_match('/[\x00-\x1F\x7F]/',$v)) throw new InvalidArgumentException('Некорректное текстовое поле'); return trim($v); }
 function required(array $a,string $k,int $max=250): string { $v=clean($a[$k]??'',$max); if($v==='') throw new InvalidArgumentException('Заполните поле: '.$k); return $v; }
 function publicUrl(string $url): string {
@@ -289,7 +290,7 @@ function worker(bool $once=false): void {
     $lock=fopen(home().'/worker.lock','c');if(!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('Worker already running');
     // A previous process may have died after the remote service accepted its request.
     sql("UPDATE leads SET state=CASE WHEN state='partner_pending' THEN 'partner_review' ELSE 'binom_review' END,message='Процесс прервался. Сверьте результат перед повтором',updated=? WHERE state IN ('binom_pending','partner_pending')",[gmdate('c')]);
-    do {setting('worker_heartbeat',(string)time());$ids=sql("SELECT id FROM leads WHERE state IN ('queued','click_ready') ORDER BY created LIMIT 20")->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();if(!$once)sleep(2);}while(!$once);
+    do {setting('worker_heartbeat',(string)time());$ids=sql("SELECT id FROM leads WHERE state IN ('queued','click_ready') ORDER BY created LIMIT 20")->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick();if(!$once)sleep(2);}while(!$once);
 }
 function postbackKey(string $rid,array $route): string {
     return hash_hmac('sha256','lemonad-postback|'.$rid.'|'.$route['secret'],file_get_contents(home().'/master.key'));
@@ -585,7 +586,14 @@ HTML;
       <h3>Проверьте доставку</h3>
       <p>Администратор включает «Проверку доставки TikTok». В кабинете создайте отдельную форму Lead Bridge Test без рекламы и интеграций. В карточке «Проверка доставки TikTok» выберите её кабинет, введите Form ID и нажмите «Подписаться и создать тестовый лид».</p>
       <p>После получения события обновите страницу и откройте «Предварительный просмотр тестового лида». Мост прочитает ответы через TikTok API и покажет, прошёл ли телефон проверку. Если привязки нет или нужно проверить другую связку, выберите её и нажмите «Проверить без отправки». Выбор действует только на этот прогон. Если TikTok вернул тестовый номер в неверном формате, мост проверит параметры связки с подставным номером.</p>
-      <p>Отправка в Binom, партнёрку и обратные статусы TikTok для прямого подключения пока недоступны. Для действующего трафика используйте настроенный источник Google Sheets.</p>
+      <h3>Включите приём из рабочей формы</h3>
+      <ol>
+        <li>Откройте «TikTok → Приём заявок через TikTok API → Подготовить источник TikTok». Выберите кабинет и связку, укажите Form ID. Для общей формы укажите ID библиотеки этого кабинета.</li>
+        <li>Для стандартной формы оставьте ключи <code>name</code> и <code>phone_number</code>. Если вы переименовали поля в настройках формы, укажите их ключи из отчёта TikTok. Нажмите «Подготовить приём».</li>
+        <li>Откройте источник и выберите «Включить приём и отправку». Когда TikTok подтвердит подписку, новые лиды будут проверяться через API и появляться в «Журнале лидов». Для источника видны последние уведомления и причины отказов.</li>
+        <li>Для временной остановки нажмите «Приостановить приём». Лиды, уже переданные в рабочую очередь, продолжают обрабатываться.</li>
+      </ol>
+      <p>Обратный статус партнёрки виден в журнале. Из прямого источника мост пока не отправляет статусы обратно в TikTok.</p>
     </section>
   </div>
 </dialog>
@@ -720,7 +728,7 @@ function panel(): void {
         }
         else{
             $compactRoute=$page==='route'&&$edit!=='';
-            if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
+            if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div><div class="card"><h2>TikTok API</h2><a href="?page=tiktok&amp;intake_route='.rawurlencode($edit).'#tiktok-intake">Подключить форму к этой связке →</a></div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
             echo '<div class="card"><h2>'.($edit?'Редактирование':'Новая запись').'</h2><form method="post">'.csrf().'<input type="hidden" name="op" value="save"><input type="hidden" name="kind" value="'.$page.'"><input type="hidden" name="id" value="'.h($edit).'">';if($page==='route')routePartnerSelect($v['partner']??'');input('name','Название',$v['name']??'');if(isAdmin()){if(!$edit)options('owner','Владелец',accountOptions(),currentUser()['id']);else echo '<p class="muted">Владелец: '.h(accountOptions()[ownerOf($edit)]??'').'</p>';}
             if($page==='tracker'){options('version','Версия',['v1'=>'Binom v1','v2'=>'Binom v2'],$v['version']??'v1');input('click_url','Полный Click URL без параметров (например https://tracker.com/click.php)',$v['click_url']??'','url');input('api_key','API key — оставьте пустым, чтобы сохранить текущий','','password',!$edit);echo '<p class="muted">Для v1: используется clickid из ответа Click API; старый параметр binom_click_id в URL оффера также поддерживается. Для v2: обычно используется /click. Ключ для v1: Settings → API; для v2: API_KEY из Settings → Click API. Проверка связки создаёт технический клик без отправки в ПП.</p>';}
             elseif($page==='partner'){options('type','Партнёрка для отправки',postbackProviders(),$v['type']??'lemonad');echo '<fieldset data-partner-account style="border:0;padding:0;min-width:0" '.(($v['type']??'lemonad')==='lemonad'?'hidden disabled':'').'>';options('account_type','Тип аккаунта',['webmaster'=>'Вебмастер','agency'=>'Агентство'],partnerAccountType($v));echo '<p class="muted">Выберите тип, выданный вам партнёркой. Вебмастеру нужен ID потока; агентству — только ID оффера. Изменение применяется к новым заявкам всех связок этого аккаунта; уже принятые заявки сохраняют прежние настройки.</p></fieldset>';echo '<p class="muted">Адрес API выбирается автоматически по партнёрке. Сеть существующей записи менять нельзя; тип аккаунта можно изменить выше. Skylead/Cashfactories/Offerstore: токен из профиля; попросите менеджера включить отправку по API.</p>'; input('token','Токен аккаунта — пустое поле сохраняет текущий','','password',!$edit);}

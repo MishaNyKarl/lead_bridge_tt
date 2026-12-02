@@ -243,7 +243,7 @@ function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?ar
     }
     return $data;
 }
-function tiktokReadFormFields(array $grants,string $advertiser,string $form,?callable $http=null,?array &$diagnostic=null,string $library=''): bool {
+function tiktokReadFormFields(array $grants,string $advertiser,string $form,?callable $http=null,?array &$diagnostic=null,string $library='',?array &$keys=null): bool {
     if(!tiktokId($form))throw new InvalidArgumentException('Укажите числовой Form ID.');
     if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
     $token=tiktokGrantToken($grants,$advertiser);
@@ -251,6 +251,7 @@ function tiktokReadFormFields(array $grants,string $advertiser,string $form,?cal
     $query=http_build_query(['lead_source'=>'INSTANT_FORM']+$source+['page_id'=>$form]);
     $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.$query,null,['Access-Token: '.$token],$http,$diagnostic);
     $fields=$data['fields']??null;
+    $keys=is_array($fields)?array_values(array_filter($fields,'is_string')):[];
     return is_array($fields)&&array_is_list($fields)&&$fields!==[];
 }
 function tiktokAccountNames(array $grant,?callable $http=null): array {
@@ -288,6 +289,7 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 }
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
+    if(tiktokIntakeMutation($op,$user))return true;
     if($op==='tiktok_preview_test'){
         tiktokPreviewMutation($user['id'],tiktokConfig(),required($_POST,'preview_advertiser',40),
             required($_POST,'preview_form',40),required($_POST,'preview_lead',40),clean($_POST['preview_route']??'',80));
@@ -373,6 +375,7 @@ function tiktokPage(): void {
     echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_connect"><button>'.($grants?'Добавить кабинеты или обновить доступ':'Подключить TikTok').'</button></form>';
     if(!$grants){
         echo '</div>';
+        tiktokIntakeCard($user,$config,[],'');
         tiktokDeliveryCard($user['id'],$config);
         return;
     }
@@ -392,6 +395,7 @@ function tiktokPage(): void {
     $formId=$_GET['form_id']??'';
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
+    tiktokIntakeCard($user,$config,$labels,$id);
     tiktokRoutingCard($user['id'],$config['app_id'],$labels,$id);
     tiktokDeliveryCard($user['id'],$config);
     if(($_GET['check_form']??null)==='1'){
@@ -419,7 +423,10 @@ function tiktokPage(): void {
             if(!$forms['list'])echo '<p>Опубликованных форм на этой странице нет.</p>';
             else{
                 echo '<ul>';
-                foreach($forms['list'] as $form)echo '<li>'.h($form['title']).' <code>'.h($form['page_id']).'</code></li>';
+                foreach($forms['list'] as $form){
+                    $prepare=http_build_query(['page'=>'tiktok','advertiser'=>$id,'library'=>$library,'form_id'=>$form['page_id']]);
+                    echo '<li>'.h($form['title']).' <code>'.h($form['page_id']).'</code> <a href="?'.h($prepare).'#tiktok-intake">Подготовить приём</a></li>';
+                }
                 echo '</ul>';
             }
             $url='?page=tiktok&amp;advertiser='.rawurlencode($id).($library===''?'':'&amp;library='.rawurlencode($library)).'&amp;form_page=';
@@ -486,8 +493,10 @@ function tiktokFormCheckCard(string $appId,array $grants,mixed $advertiser,mixed
         if(!tiktokId($advertiser))throw new InvalidArgumentException('Выберите рекламный кабинет.');
         if(!tiktokId($form))throw new InvalidArgumentException('Укажите числовой Form ID.');
         if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
-        $readable=tiktokReadFormFields($grants,$advertiser,$form,diagnostic:$diagnostic,library:$library);
+        $keys=[];
+        $readable=tiktokReadFormFields($grants,$advertiser,$form,diagnostic:$diagnostic,library:$library,keys:$keys);
         echo '<p>'.($readable?'TikTok вернул поля формы.':'TikTok ответил успешно, но поля формы отсутствуют.').'</p>';
+        if($keys)echo '<p>Ключи полей формы · '.h(implode(', ',$keys)).'</p>';
     }catch(InvalidArgumentException $e){echo '<p role="alert">'.h($e->getMessage()).'</p>';}
     catch(Throwable $e){echo '<p role="alert">Не удалось проверить Form ID.</p>';}
     if(tiktokId($advertiser)&&tiktokId($form)){

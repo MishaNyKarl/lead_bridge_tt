@@ -438,3 +438,42 @@ $sharedHttp=static function($url,$body,$headers)use($shared,$workingLead){
 };
 $sharedDiag=[];
 check(tiktokIntakeRead($shared,$workingLead,'token-two',$sharedHttp,$sharedDiag)['advertiser_id']===$b,'shared lead resolves only after its ad is verified');
+
+// The same Business Center form can feed two independent cabinet routes.
+$sharedForm='9223372036854775964';
+$sharedRoute=entity('route-first','route');
+saveEntity('shared-second','route',array_replace($sharedRoute,['name'=>'Shared second route']));
+sql("UPDATE entities SET owner='a' WHERE id='shared-second'");
+$sharedCases=[
+    $b=>['library'=>'9223372036854775971','route'=>'route-first','lead'=>'9223372036854775965'],
+    $c=>['library'=>'9223372036854775972','route'=>'shared-second','lead'=>'9223372036854775966']
+];
+$readSharedForm=static fn()=>reply(['meta_data'=>['page_id'=>$sharedForm,'page_name'=>'Shared fixture'],'fields'=>['name','mobile']]);
+foreach($sharedCases as $cabinet=>$case){
+    tiktokIntakeSave($config,'a',$grants,[
+        'advertiser'=>$cabinet,'form'=>$sharedForm,'library'=>$case['library'],'route'=>$case['route'],
+        'name_field'=>'name','phone_field'=>'mobile'
+    ],$readSharedForm);
+    $id=(int)sql('SELECT id FROM tiktok_sources WHERE app=? AND advertiser=? AND form=?',['1234',$cabinet,$sharedForm])->fetchColumn();
+    tiktokIntakeEnable($config,'a',$id,static function($url,$body)use($sharedForm,$case){
+        $detail=json_decode($body,true,16,JSON_THROW_ON_ERROR)['subscription_detail'];
+        check($detail['page_id']===$sharedForm&&$detail['library_id']===$case['library']&&!isset($detail['advertiser_id']),
+            'each shared-form subscription uses its own library and the same form ID');
+        return reply(['subscription_id'=>$case['library']]);
+    });
+    check(tiktokIntakeHint('1234',['notification'=>['page_id'=>$sharedForm,'advertiser_id'=>$cabinet,
+        'library_id'=>$case['library'],'id'=>$case['lead']]])===true,'shared-form notification matches its own source');
+}
+$sharedFixtureRead=static function($url,$body,$headers)use($sharedForm,$sharedCases){
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    $case=$sharedCases[$query['advertiser_id']];
+    check($query['page_id']===$sharedForm&&$query['lead_id']===$case['lead'],'shared form readback stays in the incoming advertiser scope');
+    return reply(['meta_data'=>['page_id'=>$sharedForm,'lead_id'=>$case['lead'],'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
+        'lead_data'=>['mobile'=>'+12025550123']]);
+};
+tiktokIntakeTick($sharedFixtureRead);
+tiktokIntakeTick($sharedFixtureRead);
+foreach($sharedCases as $case){
+    check(sql("SELECT route FROM leads WHERE external_id=? AND state='queued'",[$case['lead']])->fetchColumn()===$case['route'],
+        'each shared-form lead reaches its own route');
+}

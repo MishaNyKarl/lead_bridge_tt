@@ -21,3 +21,9 @@ test(routeCopyName('Test',['Test copy1','Test copy3'])==='Test copy4','copy numb
 test(routeCopyName('Test copy3',['Test copy1','Test copy3'])==='Test copy4','copy of copy retains base');
 test(strlen(routeCopyName(str_repeat('Я',125),[]))<=250,'long copy name remains editable');
 test(str_contains(uiIcon('copy'),'<svg'),'Lucide copy icon embedded');
+ob_start();buyerManual();$guide=ob_get_clean();
+[$sheetsGuide,$apiGuide]=explode('<section id="help-api" hidden>',$guide,2);
+test(str_contains($sheetsGuide,'id="help-sheets"')&&str_contains($sheetsGuide,'Google Sheets'),'Sheets guidance remains available in buyer help');
+test(str_contains($apiGuide,'View details → Link accounts → Advertiser accounts')
+    &&str_contains($apiGuide,'Form ID остаётся общим')&&str_contains($apiGuide,'Пилот общей формы')
+    &&str_contains($apiGuide,'Включить приём и отправку'),'API help covers form sharing, pilot and explicit activation');

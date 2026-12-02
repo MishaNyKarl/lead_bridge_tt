@@ -110,7 +110,7 @@ function tiktokIntakeContext(array $packet,int $depth=0): array {
     foreach($packet as $key=>$value){
         $alias=$aliases[strtolower(str_replace(['_','-'],'',(string)$key))]??null;
         if(is_int($value))$value=(string)$value;
-        if($alias!==null&&tiktokId($value))$part[$alias][]=$value;
+        if($alias!==null&&tiktokId($value)&&$value!=='0')$part[$alias][]=$value;
         if(is_string($value)){
             $value=ltrim($value);
             if(str_starts_with($value,'{')||str_starts_with($value,'['))$value=json_decode($value,true,32,JSON_BIGINT_AS_STRING);
@@ -136,8 +136,12 @@ function tiktokIntakeHint(string $app,array $packet,string $logId=''): ?bool {
     if(($context['form_id']??$form)!==$form)return null;
     $conditions=['app=?',"state IN ('active','paused','registering')"];
     $args=[$app];
-    foreach(['subscription'=>$subscription,'advertiser'=>$advertiser,'form'=>$form,'library'=>$library] as $field=>$value){
+    foreach(['subscription'=>$subscription,'advertiser'=>$advertiser,'form'=>$form] as $field=>$value){
         if($value!==''){$conditions[]=$field.'=?';$args[]=$value;}
+    }
+    if($library!==''){
+        $conditions[]=$advertiser!==''?"(library='' OR library=?)":'library=?';
+        $args[]=$library;
     }
     tiktokIntakeSchema();
     $sources=sql('SELECT id,state FROM tiktok_sources WHERE '.implode(' AND ',$conditions).'
@@ -193,12 +197,20 @@ function tiktokIntakeExistingLead(string $owner,string $lead): bool {
     return (bool)sql('SELECT 1 FROM leads l JOIN entities e ON e.id=l.route WHERE e.owner=? AND l.external_id=? LIMIT 1',[$owner,$lead])->fetchColumn();
 }
 function tiktokIntakeRead(array $source,string $lead,string $token,callable $http,array &$diagnostic): array {
-    $scope=$source['library']===''?['advertiser_id'=>$source['advertiser']]:['library_id'=>$source['library']];
-    $query=http_build_query(['lead_source'=>'INSTANT_FORM']+$scope+['page_id'=>$source['form'],'lead_id'=>$lead]);
+    $params=['lead_source'=>'INSTANT_FORM','page_id'=>$source['form'],'lead_id'=>$lead];
     $headers=['Access-Token: '.$token];
+    $query=http_build_query($params+['advertiser_id'=>$source['advertiser']]);
+    try {
+        $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic);
+        return tiktokIntakePayload($source,$lead,$data);
+    }catch(InvalidArgumentException $e){
+        if($source['library']===''||!in_array($diagnostic['code']??null,[40001,40002],true))throw $e;
+    }
+    $diagnostic=[];
+    $query=http_build_query($params+['library_id'=>$source['library']]);
     $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic);
     $payload=tiktokIntakePayload($source,$lead,$data);
-    if($source['library']!==''&&tiktokIntakeId($data['meta_data']['advertiser_id']??null)===''){
+    if(tiktokIntakeId($data['meta_data']['advertiser_id']??null)===''){
         // A library may cover multiple advertisers. Validate the returned ad in the selected cabinet.
         if($payload['ad_id']==='')throw new InvalidArgumentException('TikTok не вернул ID объявления для проверки кабинета общей формы.');
         $query=http_build_query(['advertiser_id'=>$source['advertiser'],'filtering'=>json_encode(['ad_ids'=>[$payload['ad_id']]],JSON_THROW_ON_ERROR)]);

@@ -258,6 +258,7 @@ check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['
 check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['HTTP_X_TT_LOGID']),'acknowledges identical notification retry');
 $nested=['notification'=>json_encode(['details'=>[['leadId'=>'9223372036854775992']]],JSON_THROW_ON_ERROR)];
 check(tiktokDeliveryMatchNotification('1234',$nested,$notificationServer['HTTP_X_TT_LOGID']),'matches exact API lead ID in a nested notification');
+check(tiktokDeliveryTestLeadFields($nested,'9223372036854775992')===['leadId'],'logs the structural key of the confirmed test ID');
 check(!tiktokDeliveryMatchNotification('1234',['notification'=>['leadId'=>'prefix-9223372036854775992']],$notificationServer['HTTP_X_TT_LOGID']),'substring cannot match a confirmed lead');
 check(tiktokDeliveryContext([['lead_id'=>7712345678901234567]])===['lead_id'=>'7712345678901234567'],'exact integer event IDs become decimal strings');
 $receipts=sql("SELECT owner,data FROM tiktok_delivery_probe WHERE json_extract(data,'$.result')=?",['Уведомление совпало с тестовым лидом, подтверждённым TikTok API'])->fetchAll();
@@ -423,6 +424,10 @@ $shared=array_replace($source,['library'=>$library]);
 $sharedHttp=static function($url,$body,$headers)use($shared,$workingLead){
     parse_str(parse_url($url,PHP_URL_QUERY),$query);
     if(str_contains($url,'/lead/get/')){
+        if(isset($query['advertiser_id'])){
+            check($query['advertiser_id']===$shared['advertiser'],'shared intake tries advertiser-scoped read before using library');
+            return ['code'=>200,'error'=>'','body'=>'{"code":40001,"message":"denied"}'];
+        }
         check($query['library_id']===$shared['library']&&!isset($query['advertiser_id']),'shared form leads are read in their library scope');
         return reply(['meta_data'=>['page_id'=>$shared['form'],'lead_id'=>$workingLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
             'lead_data'=>['mobile'=>'+12025550123']]);

@@ -20,7 +20,7 @@ function tiktokDeliverySignatureStatus(string $body,string $header,string $secre
     return $secret!==''&&hash_equals(hash_hmac('sha256',$parts[1].'.'.$body,$secret),strtolower($parts[2]))
         ?'verified':'signature_mismatch';
 }
-function tiktokDeliveryProbeLog(array $server,string $handler,string $result,array $packet=[]): void {
+function tiktokDeliveryProbeLog(array $server,string $handler,string $result,array $packet=[],string $testLead=''): void {
     $knownHeaders=['HTTP_TIKTOK_SIGNATURE','HTTP_X_TIKTOK_SIGNATURE','HTTP_X_TT_SIGNATURE','HTTP_X_SIGNATURE',
         'HTTP_SIGNATURE','HTTP_X_TT_LOGID','HTTP_WEBHOOK_SCHEMA_VERSION'];
     $headers=array_values(array_filter($knownHeaders,static fn($name)=>isset($server[$name])));
@@ -33,7 +33,25 @@ function tiktokDeliveryProbeLog(array $server,string $handler,string $result,arr
         if(array_key_exists($field,$packet))$diagnostic['field_types'][$field]=gettype($packet[$field]);
     }
     if($packet)$diagnostic['identifier_fields']=array_keys(tiktokIntakeContext($packet));
+    if($testLead!=='')$diagnostic['test_lead_fields']=tiktokDeliveryTestLeadFields($packet,$testLead);
     error_log('Lead Bridge TikTok ingress '.json_encode($diagnostic,JSON_THROW_ON_ERROR));
+}
+function tiktokDeliveryTestLeadFields(array $packet,string $lead,int $depth=0,string $parent=''): array {
+    if($depth===8)return [];
+    $keys=[];
+    foreach($packet as $key=>$value){
+        if((is_string($value)||is_int($value))&&(string)$value===$lead){
+            $field=is_string($key)?$key:$parent;
+            if(preg_match('/^[a-zA-Z_]{1,32}$/D',$field))$keys[]=$field;
+            continue;
+        }
+        if(is_string($value)){
+            $value=ltrim($value);
+            if(str_starts_with($value,'{')||str_starts_with($value,'['))$value=json_decode($value,true,32,JSON_BIGINT_AS_STRING);
+        }
+        if(is_array($value))$keys=array_merge($keys,tiktokDeliveryTestLeadFields($value,$lead,$depth+1,is_string($key)?$key:$parent));
+    }
+    return array_values(array_unique($keys,SORT_STRING));
 }
 function tiktokDeliveryContext(array $payload): array {
     $context=[];
@@ -88,7 +106,7 @@ function tiktokDeliveryNotificationIds(array $packet,int $depth=0): array {
     }
     return $ids;
 }
-function tiktokDeliveryMatchNotification(string $app,array $packet,string $logId): bool {
+function tiktokDeliveryMatchNotification(string $app,array $packet,string $logId,?string &$matchedLead=null): bool {
     if(isset($packet['client_key'])&&$packet['client_key']!==$app)return false;
     $context=tiktokDeliveryPacketContext($packet);
     tiktokDeliveryTestSchema();
@@ -107,6 +125,7 @@ function tiktokDeliveryMatchNotification(string $app,array $packet,string $logId
     sql('INSERT OR IGNORE INTO tiktok_delivery_probe VALUES(?,?,?,?,?)',[
         hash('sha256',$app.'|notification|'.$test['lead']),$app,$test['owner'],gmdate('c'),json_encode($receipt,JSON_THROW_ON_ERROR)
     ]);
+    $matchedLead=$test['lead'];
     return true;
 }
 function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
@@ -156,8 +175,9 @@ function tiktokDeliveryEndpoint(): never {
             tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_notification');
             jsonReply(['status'=>'invalid_event'],400);
         }
-        if($probe&&tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'])){
-            tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched',$packet);
+        $matchedLead=null;
+        if($probe&&tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'],$matchedLead)){
+            tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched',$packet,$matchedLead);
             jsonReply(['status'=>'ok']);
         }
         $accepted=tiktokIntakeHint($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID']);

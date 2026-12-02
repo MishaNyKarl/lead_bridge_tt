@@ -1,6 +1,48 @@
 <?php
 const TIKTOK_API = 'https://business-api.tiktok.com/open_api';
 
+function tiktokScopes(mixed $value): ?array {
+    if(!is_array($value)||!array_is_list($value))return null;
+    $scopes=[];
+    foreach($value as $scope){
+        if(!is_int($scope)&&!tiktokId($scope))return null;
+        if(!tiktokId((string)$scope))return null;
+        $scopes[]=(string)$scope;
+    }
+    return array_values(array_unique($scopes));
+}
+function tiktokJournal(string $url,?array $body,array $headers,array $response,mixed $data,string $outcome,int $started): void {
+    $user=currentLocalUser();
+    if(!$user)return;
+    try{
+        $path=parse_url($url,PHP_URL_PATH);
+        parse_str(parse_url($url,PHP_URL_QUERY)??'',$query);
+        $event=['at'=>gmdate('c'),'path'=>$path,'result'=>$outcome,'ms'=>(int)((hrtime(true)-$started)/1000000)];
+        foreach(['advertiser_id','library_id','page_id','page'] as $key){
+            if(tiktokId($query[$key]??null))$event[$key]=$query[$key];
+        }
+        $app=$body['app_id']??tiktokConfig()['app_id']??null;
+        if(tiktokId($app))$event['app_id']=$app;
+        if(!empty($response['code']))$event['http']=(int)$response['code'];
+        if(is_int($data['code']??null))$event['code']=$data['code'];
+        $requestId=$data['request_id']??null;
+        if(is_string($requestId)&&preg_match('/^[a-f0-9]{16,64}$/Di',$requestId)
+            &&!in_array($requestId,$body??[],true)&&!in_array('Access-Token: '.$requestId,$headers,true)
+            &&$requestId!==($data['data']['access_token']??null)){
+            $event['request_id']=$requestId;
+        }
+        if($path==='/open_api/v2.0/oauth2/access_token/'&&$outcome==='Ответ получен'){
+            $scopes=tiktokScopes($data['data']['scope']??null);
+            if($scopes!==null)$event['scope']=$scopes;
+        }
+        if(is_array($data['data']['list']??null))$event['rows']=count($data['data']['list']);
+        if(is_array($data['data']['fields']??null))$event['fields']=count($data['data']['fields']);
+        db()->exec('CREATE TABLE IF NOT EXISTS tiktok_requests (id INTEGER PRIMARY KEY,owner TEXT NOT NULL,data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS tiktok_requests_owner ON tiktok_requests(owner,id DESC)');
+        sql('INSERT INTO tiktok_requests(owner,data) VALUES(?,?)',[$user['id'],json_encode($event,JSON_THROW_ON_ERROR)]);
+        sql('DELETE FROM tiktok_requests WHERE owner=? AND id IN (SELECT id FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT -1 OFFSET 100)',[$user['id'],$user['id']]);
+    }catch(Throwable $e){error_log('Lead Bridge TikTok: не удалось записать диагностику');}
+}
 function tiktokCallbackUrl(): string {
     return rtrim(setting('base_url'),'/').'/?tiktok=callback';
 }
@@ -23,7 +65,12 @@ function tiktokGrants(string $owner,array $config): array {
 }
 function tiktokCall(string $url,?array $body,array $headers,?callable $http=null,?array &$diagnostic=null): array {
     if($body!==null)$headers[]='Content-Type: application/json';
-    $r=($http??'httpRequest')($url,$body===null?null:json_encode($body,JSON_THROW_ON_ERROR),$headers);
+    $started=hrtime(true);
+    try{$r=($http??'httpRequest')($url,$body===null?null:json_encode($body,JSON_THROW_ON_ERROR),$headers);}
+    catch(Throwable $e){
+        tiktokJournal($url,$body,$headers,[],null,'Ошибка выполнения запроса',$started);
+        throw $e;
+    }
     $data=json_decode($r['body'],true,512,JSON_BIGINT_AS_STRING);
     if($r['error']||$r['code']<200||$r['code']>=300||($data['code']??null)!==0||!is_array($data['data']??null)){
         $providerCode=$data['code']??null;
@@ -39,6 +86,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
                 $detail.=' TikTok упомянул параметр '.strtolower($match[1]).'.';
             }
         }
+        tiktokJournal($url,$body,$headers,$r,$data,$detail,$started);
         if($diagnostic===null&&is_int($providerCode)&&$providerCode!==0)$detail.=' Код TikTok '.$providerCode.'.';
         if($diagnostic!==null){
             $diagnostic['http']=$r['code'];
@@ -48,6 +96,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
         }
         throw new InvalidArgumentException($detail);
     }
+    tiktokJournal($url,$body,$headers,$r,$data,'Ответ получен',$started);
     return $data['data'];
 }
 function tiktokHandoff(string $url,string $link): never {
@@ -113,7 +162,10 @@ function tiktokFinish(?callable $http=null,?array &$diagnostic=null): void {
             $grant['ids']=array_values(array_diff($grant['ids'],$ids));
             if($grant['ids'])$grants[]=$grant;
         }
-        $grants[]=['ids'=>$ids,'token'=>$token];
+        $grant=['ids'=>$ids,'token'=>$token];
+        $scopes=tiktokScopes($data['scope']??null);
+        if($scopes!==null)$grant['scope']=$scopes;
+        $grants[]=$grant;
         sql('INSERT INTO tiktok_grants VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET data=excluded.data',[
             $user['id'],seal(['app_id'=>$config['app_id'],'grants'=>$grants])
         ]);
@@ -179,14 +231,15 @@ function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?ar
     }
     return $data;
 }
-function tiktokReadFormFields(array $grants,string $advertiser,string $form,?callable $http=null,?array &$diagnostic=null): bool {
+function tiktokReadFormFields(array $grants,string $advertiser,string $form,?callable $http=null,?array &$diagnostic=null,string $library=''): bool {
     if(!tiktokId($form))throw new InvalidArgumentException('Укажите числовой Form ID.');
+    if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
     $token=tiktokGrantToken($grants,$advertiser);
-    $query=http_build_query(['advertiser_id'=>$advertiser,'page_id'=>$form]);
-    $data=tiktokCall(TIKTOK_API.'/v1.3/page/field/get/?'.$query,null,['Access-Token: '.$token],$http,$diagnostic);
+    $source=$library===''?['advertiser_id'=>$advertiser]:['library_id'=>$library];
+    $query=http_build_query(['lead_source'=>'INSTANT_FORM']+$source+['page_id'=>$form]);
+    $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.$query,null,['Access-Token: '.$token],$http,$diagnostic);
     $fields=$data['fields']??null;
-    return (is_string($fields)&&trim($fields)!==''&&!in_array(trim($fields),['[]','{}','null'],true))
-        ||(is_array($fields)&&$fields!==[]);
+    return is_array($fields)&&array_is_list($fields)&&$fields!==[];
 }
 function tiktokAccountNames(array $grant,?callable $http=null): array {
     $labels=[];
@@ -274,6 +327,7 @@ function tiktokSettings(): void {
 function tiktokPage(): void {
     $user=requireUser();
     tiktokShowDiagnostic($user['id']);
+    tiktokShowJournal($user['id']);
     $config=tiktokConfig();
     echo '<div class="card"><h2>Подключение TikTok</h2>';
     if(!$config){
@@ -303,7 +357,7 @@ function tiktokPage(): void {
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
     if(($_GET['check_form']??null)==='1'){
-        tiktokFormCheckCard($config['app_id'],$grants,$requested,$formId);
+        tiktokFormCheckCard($config['app_id'],$grants,$requested,$formId,$library);
         tiktokDisconnectForm();
         return;
     }
@@ -387,19 +441,41 @@ function tiktokLibrariesCard(string $appId,array $grants,mixed $id): void {
     echo '</div>';
 }
 
-function tiktokFormCheckCard(string $appId,array $grants,mixed $advertiser,mixed $form): void {
+function tiktokFormCheckCard(string $appId,array $grants,mixed $advertiser,mixed $form,mixed $library): void {
     echo '<div class="card"><h2>Проверка Form ID</h2>';
     $diagnostic=[];
     try{
         if(!tiktokId($advertiser))throw new InvalidArgumentException('Выберите рекламный кабинет.');
         if(!tiktokId($form))throw new InvalidArgumentException('Укажите числовой Form ID.');
-        $readable=tiktokReadFormFields($grants,$advertiser,$form,diagnostic:$diagnostic);
+        if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
+        $readable=tiktokReadFormFields($grants,$advertiser,$form,diagnostic:$diagnostic,library:$library);
         echo '<p>'.($readable?'TikTok вернул поля формы.':'TikTok ответил успешно, но поля формы отсутствуют.').'</p>';
     }catch(InvalidArgumentException $e){echo '<p role="alert">'.h($e->getMessage()).'</p>';}
     catch(Throwable $e){echo '<p role="alert">Не удалось проверить Form ID.</p>';}
     if(tiktokId($advertiser)&&tiktokId($form)){
-        echo '<p>Приложение '.h($appId).' · Кабинет '.h($advertiser).' · Форма '.h($form).' · <code>/v1.3/page/field/get/</code></p>';
+        echo '<p>Приложение '.h($appId).' · Кабинет '.h($advertiser).' · Форма '.h($form).(tiktokId($library)?' · Библиотека '.h($library):'').' · <code>/v1.3/lead/field/get/</code></p>';
         tiktokShowRequestDetails($diagnostic);
     }
     echo '</div>';
+}
+
+function tiktokShowJournal(string $owner): void {
+    if(!sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tiktok_requests'")->fetchColumn())return;
+    $rows=sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 100',[$owner])->fetchAll(PDO::FETCH_COLUMN);
+    if(!$rows)return;
+    echo '<details class="card"><summary>Журнал запросов TikTok</summary><div class="scroll"><table><thead><tr><th>Время</th><th>Запрос</th><th>Результат</th></tr></thead><tbody>';
+    foreach($rows as $stored){
+        $event=json_decode($stored,true,512,JSON_THROW_ON_ERROR);
+        echo '<tr><td>'.h(displayDate($event['at'])).'</td><td><code>'.h($event['path']).'</code>';
+        foreach(['app_id'=>'Приложение','advertiser_id'=>'Кабинет','library_id'=>'Библиотека','page_id'=>'Форма','page'=>'Страница'] as $key=>$label){
+            if(isset($event[$key]))echo '<br>'.h($label.' '.$event[$key]);
+        }
+        echo '</td><td>'.h($event['result'].' · '.$event['ms'].' мс');
+        if(isset($event['rows']))echo '<br>Записей: '.h($event['rows']);
+        if(isset($event['fields']))echo '<br>Полей: '.h($event['fields']);
+        if(isset($event['scope']))echo '<br>OAuth scope: '.h(implode(', ',$event['scope']));
+        tiktokShowRequestDetails($event);
+        echo '</td></tr>';
+    }
+    echo '</tbody></table></div></details>';
 }

@@ -256,6 +256,10 @@ check(!tiktokDeliveryMatchNotification('1234',['lead_id'=>'99'],$notificationSer
 check(!tiktokDeliveryMatchNotification('1234',['lead_id'=>'9223372036854775992','advertiser_id'=>'1'],$notificationServer['HTTP_X_TT_LOGID']),'wrong cabinet cannot match a test lead');
 check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['HTTP_X_TT_LOGID']),'matches exact lead confirmed through the TikTok API');
 check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['HTTP_X_TT_LOGID']),'acknowledges identical notification retry');
+$nested=['notification'=>json_encode(['details'=>[['leadId'=>'9223372036854775992']]],JSON_THROW_ON_ERROR)];
+check(tiktokDeliveryMatchNotification('1234',$nested,$notificationServer['HTTP_X_TT_LOGID']),'matches exact API lead ID in a nested notification');
+check(!tiktokDeliveryMatchNotification('1234',['notification'=>['leadId'=>'prefix-9223372036854775992']],$notificationServer['HTTP_X_TT_LOGID']),'substring cannot match a confirmed lead');
+check(tiktokDeliveryContext([['lead_id'=>7712345678901234567]])===['lead_id'=>'7712345678901234567'],'exact integer event IDs become decimal strings');
 $receipts=sql("SELECT owner,data FROM tiktok_delivery_probe WHERE json_extract(data,'$.result')=?",['Уведомление совпало с тестовым лидом, подтверждённым TikTok API'])->fetchAll();
 check(count($receipts)===1&&$receipts[0]['owner']==='a'&&!str_contains($receipts[0]['data'],'fixture-private'),'records one test receipt for its owner with no form answers');
 check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'unsigned diagnostics never enqueue leads');

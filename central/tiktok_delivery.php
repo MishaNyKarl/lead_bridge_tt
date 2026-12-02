@@ -39,7 +39,9 @@ function tiktokDeliveryContext(array $payload): array {
     foreach(['advertiser_id','library_id','page_id','form_id','lead_id','ad_id'] as $key){
         $values=[];
         foreach($payload as $part){
-            if(is_array($part)&&tiktokId($part[$key]??null))$values[]=$part[$key];
+            $value=is_array($part)?($part[$key]??null):null;
+            if(is_int($value))$value=(string)$value;
+            if(tiktokId($value))$values[]=$value;
         }
         $values=array_values(array_unique($values,SORT_STRING));
         if(count($values)>1)return [];
@@ -66,22 +68,43 @@ function tiktokDeliveryPacketContext(array $packet): array {
     if(is_array($data)&&array_is_list($data)&&count($data)===1)$data=$data[0];
     return tiktokDeliveryContext([$packet,$content,$data,$packet['meta_data']??null,$content['meta_data']??null,$data['meta_data']??null]);
 }
+function tiktokDeliveryNotificationIds(array $packet,int $depth=0): array {
+    if($depth===8)return [];
+    $ids=[];
+    foreach($packet as $value){
+        if(is_int($value))$value=(string)$value;
+        if(tiktokId($value)){
+            $ids[$value]=true;
+            continue;
+        }
+        if(is_string($value)){
+            $value=ltrim($value);
+            if(str_starts_with($value,'{')||str_starts_with($value,'[')){
+                $value=json_decode($value,true,32,JSON_BIGINT_AS_STRING);
+            }
+        }
+        if(is_array($value))$ids+=tiktokDeliveryNotificationIds($value,$depth+1);
+    }
+    return $ids;
+}
 function tiktokDeliveryMatchNotification(string $app,array $packet,string $logId): bool {
     if(isset($packet['client_key'])&&$packet['client_key']!==$app)return false;
     $context=tiktokDeliveryPacketContext($packet);
-    if(!isset($context['lead_id']))return false;
     tiktokDeliveryTestSchema();
-    $matches=sql("SELECT owner,advertiser,form FROM tiktok_delivery_tests
-        WHERE app=? AND lead=? AND state='lead_created' AND subscription<>'' LIMIT 2",[$app,$context['lead_id']])->fetchAll();
+    $candidates=isset($context['lead_id'])?[$context['lead_id']=>true]:tiktokDeliveryNotificationIds($packet);
+    if(!$candidates)return false;
+    $tests=sql("SELECT owner,advertiser,form,lead FROM tiktok_delivery_tests
+        WHERE app=? AND state='lead_created' AND subscription<>'' ORDER BY rowid DESC LIMIT 100",[$app])->fetchAll();
+    $matches=array_values(array_filter($tests,static fn($test)=>isset($candidates[$test['lead']])));
     if(count($matches)!==1)return false;
     $test=$matches[0];
     if(($context['advertiser_id']??$test['advertiser'])!==$test['advertiser']
         ||($context['page_id']??$context['form_id']??$test['form'])!==$test['form'])return false;
-    $receipt=['lead_id'=>$context['lead_id'],'advertiser_id'=>$test['advertiser'],'page_id'=>$test['form'],
+    $receipt=['lead_id'=>$test['lead'],'advertiser_id'=>$test['advertiser'],'page_id'=>$test['form'],
         'request_id'=>$logId,'result'=>'Уведомление совпало с тестовым лидом, подтверждённым TikTok API'];
     tiktokDeliverySchema();
     sql('INSERT OR IGNORE INTO tiktok_delivery_probe VALUES(?,?,?,?,?)',[
-        hash('sha256',$app.'|notification|'.$context['lead_id']),$app,$test['owner'],gmdate('c'),json_encode($receipt,JSON_THROW_ON_ERROR)
+        hash('sha256',$app.'|notification|'.$test['lead']),$app,$test['owner'],gmdate('c'),json_encode($receipt,JSON_THROW_ON_ERROR)
     ]);
     return true;
 }

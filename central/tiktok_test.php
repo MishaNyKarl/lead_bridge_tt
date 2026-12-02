@@ -154,7 +154,7 @@ saveEntity('sim-tracker','tracker',['name'=>'Fixture Tracker','version'=>'v2','c
 saveEntity('sim-partner','partner',['name'=>'Fixture Partner','type'=>'lemonad','token'=>'fixture-token']);
 foreach(['route-first','route-second'] as $routeId){
     saveEntity($routeId,'route',['name'=>$routeId,'buyer'=>'buyer-a','tracker'=>'sim-tracker','partner'=>'sim-partner',
-        'campaign_key'=>'campaign','offer_id'=>'123','active'=>true]);
+        'campaign_key'=>'campaign','offer_id'=>'123','active'=>true,'tokens'=>defaultTokens()]);
     sql('UPDATE entities SET owner=? WHERE id=?',['a',$routeId]);
 }
 $first=['advertiser'=>$b,'form'=>$formId,'library'=>$library,'route'=>'route-first'];
@@ -263,3 +263,70 @@ check(tiktokDeliveryContext([['lead_id'=>7712345678901234567]])===['lead_id'=>'7
 $receipts=sql("SELECT owner,data FROM tiktok_delivery_probe WHERE json_extract(data,'$.result')=?",['Уведомление совпало с тестовым лидом, подтверждённым TikTok API'])->fetchAll();
 check(count($receipts)===1&&$receipts[0]['owner']==='a'&&!str_contains($receipts[0]['data'],'fixture-private'),'records one test receipt for its owner with no form answers');
 check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'unsigned diagnostics never enqueue leads');
+
+// Handoff from a TikTok readback to the delivery worker, entirely inside the fixture database.
+$claim=json_decode($receipts[0]['data'],true,32,JSON_THROW_ON_ERROR);
+$readback=tiktokCall(TIKTOK_API.'/v1.3/page/lead/mock/get/?'.http_build_query([
+    'advertiser_id'=>$claim['advertiser_id'],'page_id'=>$claim['page_id'],'lead_source'=>'INSTANT_FORM'
+]),null,['Access-Token: '.tiktokGrantToken($grants,$claim['advertiser_id'])],
+    static function($url,$body,$headers)use($claim){
+        check($body===null&&$headers===['Access-Token: token-two'],'mock readback uses current cabinet grant');
+        return reply([
+            'meta_data'=>[
+                'lead_id'=>$claim['lead_id'],'page_id'=>$claim['page_id'],
+                'campaign_id'=>'12345678901234567890','ad_id'=>'31','adgroup_id'=>'34'
+            ],
+            'lead_data'=>json_encode(['name'=>'Fixture','phone_number'=>'+12025550123'],JSON_THROW_ON_ERROR)
+        ]);
+    }
+);
+$meta=$readback['meta_data'];
+check($meta['lead_id']===$claim['lead_id']&&$meta['page_id']===$claim['page_id'],'readback matches the recorded lead and form');
+$answers=json_decode($readback['lead_data'],true,32,JSON_THROW_ON_ERROR);
+$input=['lead_id'=>$meta['lead_id'],'form_id'=>$meta['page_id'],'advertiser_id'=>$claim['advertiser_id'],
+    'phone'=>$answers['phone_number'],'name'=>$answers['name'],'campaign_id'=>$meta['campaign_id'],
+    'ad_id'=>$meta['ad_id'],'adgroup_id'=>$meta['adgroup_id']];
+$resolved=tiktokResolveBinding(tiktokBindings($receipts[0]['owner'],'1234'),$input['advertiser_id'],$input['form_id']);
+$routeId=$resolved['route'];
+check($routeId==='route-first'&&ownerOf($routeId)===$receipts[0]['owner'],'exact cabinet and form resolve the owner’s route');
+$route=entity($routeId,'route');
+rejects(fn()=>enqueue($routeId,$route,array_replace($input,['phone'=>'1234'])),'invalid TikTok test phone cannot enter dispatch');
+
+$blocked=enqueue($routeId,$route,array_replace($input,['lead_id'=>'9223372036854775993']));
+$blockedCalls=[];
+processLead($blocked['receipt'],static function($url,$body,$headers)use(&$blockedCalls){
+    $blockedCalls[]=parse_url($url,PHP_URL_HOST);
+    return ['code'=>200,'error'=>'','body'=>'{"uclick":"not-a-click-id"}'];
+});
+check($blockedCalls===['tracker.example.test']&&sql('SELECT state FROM leads WHERE id=?',[$blocked['receipt']])->fetchColumn()==='binom_review',
+    'worker blocks partner dispatch when Binom provides only uclick');
+
+$queued=enqueue($routeId,$route,$input);
+$dispatchSteps=[];
+$dispatch=static function($url,$body,$headers)use(&$dispatchSteps,$queued,$input){
+    if(parse_url($url,PHP_URL_HOST)==='tracker.example.test'){
+        $dispatchSteps[]='tracker';
+        parse_str(parse_url($url,PHP_URL_QUERY),$query);
+        check($query['lead_id']===$input['lead_id']&&$query['campaign_id']===$input['campaign_id'],'Binom receives unchanged string IDs from TikTok');
+        return ['code'=>200,'error'=>'','body'=>'{"click_info":{"id":"fixture-tiktok-click"}}'];
+    }
+    check(str_contains($url,'sendmelead'),'only the partner endpoint follows Binom');
+    $dispatchSteps[]='partner';
+    $request=json_decode($body,true,32,JSON_THROW_ON_ERROR);
+    $savedClick=sql('SELECT click_id FROM leads WHERE id=?',[$queued['receipt']])->fetchColumn();
+    check($savedClick==='fixture-tiktok-click'&&$request['clickid']===$savedClick,'partner sends the persisted Binom click ID');
+    return ['code'=>200,'error'=>'','body'=>'{"result":"ok","localClickId":"fixture-partner-lead"}'];
+};
+processLead($queued['receipt'],$dispatch);
+$loadLead=static fn()=>result(sql('SELECT * FROM leads WHERE id=?',[$queued['receipt']])->fetch());
+check($loadLead()['stage']==='sent'&&$loadLead()['partner_status']==='','partner accepted the lead before any CRM status');
+$repeat=enqueue($routeId,$route,$input);
+processLead($repeat['receipt'],$dispatch);
+check($repeat['receipt']===$queued['receipt']&&$dispatchSteps===['tracker','partner'],'repeat TikTok Lead ID reuses the receipt without dispatching again');
+$callback=['partner'=>'sim-partner','key'=>partnerPostbackKey('sim-partner'),'clickid'=>'fixture-tiktok-click',
+    'status'=>'approve','leadid'=>'fixture-partner-lead'];
+saveEntity('other-partner','partner',['name'=>'Other fixture partner']);
+check(receivePostback(array_replace($callback,['partner'=>'other-partner','key'=>partnerPostbackKey('other-partner')]))['status']==='ignored',
+    'another partner account cannot update the TikTok lead');
+check(receivePostback($callback)['applied']&&$loadLead()['partner_status']==='approved'&&$loadLead()['stage']==='sent',
+    'partner postback matches the original account and updates CRM status independently of delivery');

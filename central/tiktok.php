@@ -87,9 +87,16 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
             $detail='TikTok отклонил параметры запроса.';
             // Use known parameter names only. Provider messages may echo credentials.
             $message=$data['message']??null;
-            if(is_string($message)&&preg_match('/\b(auth_code|app_id|secret|is_long_term|return_advertiser_ids|advertiser_id|business_type|page_size)\b/i',$message,$match)){
+            if(is_string($message)&&preg_match('/\b(auth_code|app_id|secret|is_long_term|return_advertiser_ids|advertiser_id|business_type|page_size|callback_url|subscription_detail|subscribe_entity|access_token|lead_source|library_id|page_id)\b/i',$message,$match)){
                 $detail.=' TikTok упомянул параметр '.strtolower($match[1]).'.';
             }
+        }
+        if(str_ends_with($url,'/subscription/subscribe/')&&is_string($data['message']??null)){
+            $message=$data['message'];
+            if(preg_match('/(?:callback|webhook|https|url)/i',$message))$detail.=' Ответ связан с адресом доставки.';
+            elseif(preg_match('/(?:already exists|already subscribed|duplicate)/i',$message))$detail.=' TikTok сообщил о существующей подписке.';
+            elseif(preg_match('/(?:permission|scope|unauthorized|not authorized)/i',$message))$detail.=' TikTok указал на разрешения.';
+            elseif(preg_match('/(?:json|parse|deserialize|marshal)/i',$message))$detail.=' TikTok указал на формат запроса.';
         }
         tiktokJournal($url,$body,$headers,$r,$data,$detail,$started);
         if($diagnostic===null&&is_int($providerCode)&&$providerCode!==0)$detail.=' Код TikTok '.$providerCode.'.';

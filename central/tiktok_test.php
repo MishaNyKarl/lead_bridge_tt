@@ -209,3 +209,18 @@ check(count($mockCalls)===3,'verifies form then creates one subscription and one
 rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp),'duplicate test does not repeat outgoing requests');
 check(count($mockCalls)===3,'test mutation replay blocked before external calls');
 check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='lead_created','stores confirmed test lead state');
+
+$sqlKey=['1234',$b,$formId];
+sql("UPDATE tiktok_delivery_tests SET state='subscription_pending',subscription='',lead='' WHERE app=? AND advertiser=? AND form=?",$sqlKey);
+$refusal=static function($url,$body,$headers)use($formId){
+    if(str_contains($url,'/lead/field/get/'))return reply(['meta_data'=>['page_id'=>$formId,'page_name'=>'Lead Bridge Test']]);
+    return ['code'=>200,'error'=>'','body'=>json_encode(['code'=>40002,'message'=>'bad callback_url hidden-info'])];
+};
+check(!tiktokDeliveryRejectedFirstAttempt('a',$sqlKey),'without explicit provider refusal a stale pending subscription cannot retry');
+tiktokJournal(TIKTOK_API.'/v1.3/subscription/subscribe/',['app_id'=>'1234','subscription_detail'=>['advertiser_id'=>$b,'page_id'=>$formId]],[],['code'=>200],['code'=>40002],'TikTok отклонил параметры запроса.',hrtime(true));
+check(tiktokDeliveryRejectedFirstAttempt('a',$sqlKey),'legacy 40002 identifies the one eligible test attempt');
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$refusal),'adjusted subscription refusal is visible');
+check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='subscription_retry','adjusted attempt is persisted');
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp),'adjusted request cannot run a second time');
+$failureLog=sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 1',['a'])->fetchColumn();
+check(str_contains($failureLog,'callback_url')&&!str_contains($failureLog,'hidden-info'),'specific failed field is logged without provider text');

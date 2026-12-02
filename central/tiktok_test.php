@@ -89,3 +89,15 @@ try{
 }
 check($diagnostic['http']===200&&$diagnostic['code']===40002&&$diagnostic['request_id']===$reportId,'safe provider diagnostics retained');
 check(!str_contains(json_encode($diagnostic),'provider-code')&&!str_contains(json_encode($diagnostic),'TEST_APP_SECRET'),'no authorization credentials in diagnostic');
+
+$formDiagnostic=[];
+$formDenied=fn()=>['code'=>403,'error'=>'','body'=>json_encode([
+    'code'=>40001,'request_id'=>$reportId,'message'=>'Permission denied. Access token: token-two'
+])];
+try{
+    tiktokForms($grants,$b,1,$formDenied,$formDiagnostic);
+    check(false,'TikTok form permission refusal rejected');
+}catch(InvalidArgumentException $e){
+    check($e->getMessage()==='TikTok отказал в доступе к операции.','forms report a permission refusal');
+}
+check($formDiagnostic===['http'=>403,'code'=>40001,'request_id'=>$reportId],'form refusal retains only safe request metadata');

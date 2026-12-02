@@ -30,6 +30,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
         $requestId=$data['request_id']??null;
         $detail='TikTok не подтвердил запрос.';
         if($r['error'])$detail='Сетевой сбой при обращении к TikTok.';
+        elseif($providerCode===40001)$detail='TikTok отказал в доступе к операции.';
         elseif($providerCode===40002){
             $detail='TikTok отклонил параметры запроса.';
             // Use known parameter names only. Provider messages may echo credentials.
@@ -43,7 +44,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
             $diagnostic['http']=$r['code'];
             $diagnostic['code']=is_int($providerCode)&&$providerCode!==0?$providerCode:null;
             $diagnostic['request_id']=is_string($requestId)&&preg_match('/^[a-f0-9]{16,64}$/Di',$requestId)
-                &&!in_array($requestId,$body??[],true)?$requestId:null;
+                &&!in_array($requestId,$body??[],true)&&!in_array('Access-Token: '.$requestId,$headers,true)?$requestId:null;
         }
         throw new InvalidArgumentException($detail);
     }
@@ -131,19 +132,22 @@ function tiktokShowDiagnostic(string $owner): void {
     echo '<p>'.h(displayDate($record['at'])).' · '.h($record['stage']).'</p>';
     if(isset($record['accounts']))echo '<p>Доступ сохранён. Кабинетов в ответе: '.h($record['accounts']).'</p>';
     else echo '<p class="error" role="alert">'.h($record['error']).'</p>';
+    tiktokShowRequestDetails($record);
+    echo '</div>';
+}
+function tiktokShowRequestDetails(array $record): void {
     $details=[];
     if(!empty($record['http']))$details[]='HTTP '.$record['http'];
     if(isset($record['code']))$details[]='Код TikTok '.$record['code'];
     if(isset($record['request_id']))$details[]='Request ID '.$record['request_id'];
     if($details)echo '<p style="overflow-wrap:anywhere">'.h(implode(' · ',$details)).'</p>';
-    echo '</div>';
 }
-function tiktokForms(array $grants,string $id,int $page,?callable $http=null): array {
+function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?array &$diagnostic=null): array {
     foreach($grants as $grant){
         if(in_array($id,$grant['ids'],true)){
             $data=tiktokCall(TIKTOK_API.'/v1.3/page/get/?'.http_build_query([
                 'advertiser_id'=>$id,'business_type'=>'LEAD_GEN','status'=>'PUBLISHED','page'=>$page,'page_size'=>50
-            ]),null,['Access-Token: '.$grant['token']],$http);
+            ]),null,['Access-Token: '.$grant['token']],$http,$diagnostic);
             if(!is_array($data['list']??null)||!array_is_list($data['list'])||!is_int($data['page_info']['total_page']??null)){
                 throw new InvalidArgumentException('TikTok вернул неполный список форм.');
             }
@@ -215,11 +219,12 @@ function tiktokPage(): void {
     if(!isset($_GET['advertiser'])){
         echo '<p>Выберите кабинет и нажмите «Загрузить формы».</p>';
     }else{
+        $diagnostic=[];
         try{
             if(!tiktokId($requested))throw new InvalidArgumentException('Некорректный ID кабинета.');
             $page=filter_var($_GET['form_page']??'1',FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
             if($page===false)throw new InvalidArgumentException('Некорректный номер страницы.');
-            $forms=tiktokForms($grants,$id,$page);
+            $forms=tiktokForms($grants,$id,$page,diagnostic:$diagnostic);
             if(!$forms['list'])echo '<p>Форм на этой странице нет.</p>';
             else{
                 echo '<ul>';
@@ -229,7 +234,16 @@ function tiktokPage(): void {
             $url='?page=tiktok&amp;advertiser='.rawurlencode($id).'&amp;form_page=';
             if($page>1)echo '<a href="'.$url.($page-1).'">Предыдущая страница</a> ';
             if($page<$forms['page_info']['total_page'])echo '<a href="'.$url.($page+1).'">Следующая страница</a>';
-        }catch(InvalidArgumentException $e){echo '<p role="alert">'.h($e->getMessage()).'</p>';}
+        }catch(InvalidArgumentException $e){
+            echo '<p role="alert">'.h($e->getMessage()).'</p>';
+            if(($diagnostic['code']??null)===40001){
+                echo '<p>Проверьте, одобрен ли <code>/page/get/</code> в Creative management → Instant Page management у приложения TikTok. После одобрения новых прав обновите доступ к кабинету. Если отказ повторится, проверьте роль пользователя в кабинете и передайте Request ID в поддержку TikTok.</p>';
+            }
+            if($diagnostic){
+                echo '<p style="overflow-wrap:anywhere">Приложение '.h($config['app_id']).' · Кабинет '.h($id).' · <code>/v1.3/page/get/</code></p>';
+                tiktokShowRequestDetails($diagnostic);
+            }
+        }
         catch(Throwable $e){echo '<p role="alert">Не удалось загрузить формы TikTok.</p>';}
     }
     echo '</div><div class="card"><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_disconnect"><button class="secondary">Удалить мои подключения TikTok</button></form></div>';

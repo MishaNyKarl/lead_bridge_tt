@@ -181,6 +181,16 @@ $now=time();$signature='t='.$now.',s='.hash_hmac('sha256',$now.'.'.$event,'fixtu
 check(tiktokDeliverySigned($event,$signature,'fixture-secret',$now),'accepts valid TikTok signature');
 check(!tiktokDeliverySigned($event.' ',$signature,'fixture-secret',$now),'rejects modified webhook body');
 check(!tiktokDeliverySigned($event,$signature,'fixture-secret',$now+301),'rejects stale TikTok signature');
+check(tiktokDeliverySignatureStatus($event,'','fixture-secret',$now)==='missing_signature','classifies missing signature');
+check(tiktokDeliverySignatureStatus($event,'other-format','fixture-secret',$now)==='invalid_signature_format','classifies wrong signature format');
+check(tiktokDeliverySignatureStatus($event,$signature,'fixture-secret',$now+301)==='signature_timestamp_outside_window','classifies stale timestamp');
+check(tiktokDeliverySignatureStatus($event.' ',$signature,'fixture-secret',$now)==='signature_mismatch','classifies signature mismatch');
+$ingressLog=$tmp.'/ingress.log';
+$previousErrorLog=ini_set('error_log',$ingressLog);
+tiktokDeliveryProbeLog(['HTTP_X_TT_LOGID'=>'fixture-log-id','HTTP_X_TIKTOK_SIGNATURE'=>'fixture-private'],'bridge_api','missing_bridge_header');
+ini_set('error_log',$previousErrorLog);
+$record=file_get_contents($ingressLog);
+check(str_contains($record,'bridge_api')&&str_contains($record,'HTTP_X_TIKTOK_SIGNATURE')&&!str_contains($record,'fixture-'),'records selected handler and header presence with no values');
 tiktokDeliveryRecord('1234',$event,'20261201163727F28FFD71AF3692E6E522');
 tiktokDeliveryRecord('1234',$event,'20261201163727F28FFD71AF3692E6E522');
 $records=sql('SELECT owner,data FROM tiktok_delivery_probe')->fetchAll();

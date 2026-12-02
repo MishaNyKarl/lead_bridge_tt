@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.18.5';
+const BRIDGE_VERSION = '1.18.6';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -359,6 +359,11 @@ function postbackGuide(string $pid): void {
 
 function jsonReply(array $a,int $code=200): never { http_response_code($code);header('Content-Type: application/json; charset=utf-8');echo json_encode($a,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);exit; }
 function api(): never {
+    if(!isset($_SERVER['HTTP_X_BRIDGE_SECRET'])
+        &&parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH)==='/action.php'
+        &&setting('tiktok_delivery_probe')!==''){
+        tiktokDeliveryProbeLog($_SERVER,'bridge_api','missing_bridge_header');
+    }
     if((int)($_SERVER['CONTENT_LENGTH']??0)>65536)jsonReply(['message'=>'Request too large'],413);
     try {
         $raw=file_get_contents('php://input',false,null,0,65537);if(strlen($raw)>65536)jsonReply(['message'=>'Request too large'],413);

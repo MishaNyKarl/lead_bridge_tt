@@ -4,9 +4,22 @@ function tiktokDeliveryEnabled(array $config): bool {
     return isset($config['app_id'])&&setting('tiktok_delivery_probe')===$config['app_id'];
 }
 function tiktokDeliverySigned(string $body,string $header,string $secret,int $now): bool {
-    if($secret===''||strlen($header)>200||!preg_match('/^t=([0-9]{10}),\s*s=([a-f0-9]{64})$/Di',$header,$parts))return false;
-    return abs($now-(int)$parts[1])<=300
-        &&hash_equals(hash_hmac('sha256',$parts[1].'.'.$body,$secret),strtolower($parts[2]));
+    return tiktokDeliverySignatureStatus($body,$header,$secret,$now)==='verified';
+}
+function tiktokDeliverySignatureStatus(string $body,string $header,string $secret,int $now): string {
+    if($header==='')return 'missing_signature';
+    if(strlen($header)>200||!preg_match('/^t=([0-9]{10}),\s*s=([a-f0-9]{64})$/Di',$header,$parts))return 'invalid_signature_format';
+    if(abs($now-(int)$parts[1])>300)return 'signature_timestamp_outside_window';
+    return $secret!==''&&hash_equals(hash_hmac('sha256',$parts[1].'.'.$body,$secret),strtolower($parts[2]))
+        ?'verified':'signature_mismatch';
+}
+function tiktokDeliveryProbeLog(array $server,string $handler,string $result): void {
+    $knownHeaders=['HTTP_TIKTOK_SIGNATURE','HTTP_X_TIKTOK_SIGNATURE','HTTP_X_TT_SIGNATURE','HTTP_X_SIGNATURE',
+        'HTTP_SIGNATURE','HTTP_X_TT_LOGID','HTTP_WEBHOOK_SCHEMA_VERSION'];
+    $headers=array_values(array_filter($knownHeaders,static fn($name)=>isset($server[$name])));
+    error_log('Lead Bridge TikTok ingress '.json_encode([
+        'handler'=>$handler,'result'=>$result,'headers_present'=>$headers
+    ],JSON_THROW_ON_ERROR));
 }
 function tiktokDeliveryContext(array $payload): array {
     $context=[];
@@ -66,13 +79,21 @@ function tiktokDeliveryEndpoint(): never {
     $config=tiktokConfig();
     if(!tiktokDeliveryEnabled($config))jsonReply(['status'=>'disabled'],404);
     $body=file_get_contents('php://input',false,null,0,65537);
-    if($body===false||strlen($body)>65536)jsonReply(['status'=>'invalid_size'],413);
-    if(!tiktokDeliverySigned($body,$_SERVER['HTTP_TIKTOK_SIGNATURE']??'',$config['secret'],time())){
-        error_log('Lead Bridge TikTok: delivery probe signature rejected');
+    if($body===false||strlen($body)>65536){
+        tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_size');
+        jsonReply(['status'=>'invalid_size'],413);
+    }
+    $signature=tiktokDeliverySignatureStatus($body,$_SERVER['HTTP_TIKTOK_SIGNATURE']??'',$config['secret'],time());
+    if($signature!=='verified'){
+        tiktokDeliveryProbeLog($_SERVER,'tiktok',$signature);
         jsonReply(['status'=>'invalid_signature'],401);
     }
     try{tiktokDeliveryRecord($config['app_id'],$body,$_SERVER['HTTP_X_TT_LOGID']??'');}
-    catch(InvalidArgumentException|JsonException $e){jsonReply(['status'=>'invalid_event'],400);}
+    catch(InvalidArgumentException|JsonException $e){
+        tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_event');
+        jsonReply(['status'=>'invalid_event'],400);
+    }
+    tiktokDeliveryProbeLog($_SERVER,'tiktok','accepted');
     jsonReply(['status'=>'ok']);
 }
 function tiktokDeliveryCard(string $owner,array $config): void {

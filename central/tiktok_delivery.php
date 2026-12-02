@@ -32,11 +32,15 @@ function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
     if(isset($packet['client_key'])&&$packet['client_key']!==$app)throw new InvalidArgumentException('Wrong app');
     $content=$packet['content']??null;
     if(is_string($content))$content=json_decode($content,true,32,JSON_BIGINT_AS_STRING);
-    $context=tiktokDeliveryContext([$packet,$content,$packet['data']??null]);
+    $data=$packet['data']??null;
+    $context=tiktokDeliveryContext([$packet,$content,$data,$content['meta_data']??null,$data['meta_data']??null]);
     $form=$context['page_id']??$context['form_id']??'';
     $advertiser=$context['advertiser_id']??'';
     $library=$context['library_id']??'';
     $owner='';$result='Кабинет или форма не подтверждены';
+    tiktokDeliveryTestSchema();
+    $testOwners=$form===''?[]:sql("SELECT DISTINCT owner FROM tiktok_delivery_tests WHERE app=? AND form=? AND (advertiser=? OR ?='')",[$app,$form,$advertiser,$advertiser])->fetchAll(PDO::FETCH_COLUMN);
+    if(count($testOwners)===1)$owner=$testOwners[0];
     tiktokRoutingSchema();
     tiktokDeliverySchema();
     if($form!==''&&$advertiser!==''){
@@ -81,6 +85,30 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         echo tiktokDeliveryEnabled($config)?'<button name="enabled" value="0">Остановить проверку доставки</button>':'<button name="enabled" value="1">Разрешить приём для проверки</button>';
         echo '</form>';
     }
+    $grants=tiktokGrants($owner,$config);
+    if($grants&&tiktokDeliveryEnabled($config)){
+        $ids=array_merge(...array_column($grants,'ids'));
+        $names=tiktokStoredAccountNames($owner,$app);
+        $labels=[];
+        foreach($ids as $id)$labels[$id]=isset($names[$id])?$names[$id].' · '.$id:$id;
+        natcasesort($labels);
+        echo '<details><summary>Создать один тестовый лид</summary><p>Используйте отдельную форму Lead Bridge Test без рекламы и рабочих интеграций. Мост создаст подписку только на неё.</p>';
+        echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_run_delivery_test">';
+        options('test_advertiser','Кабинет тестовой формы',$labels,tiktokId($_GET['advertiser']??null)?$_GET['advertiser']:'');
+        input('test_form','Form ID тестовой формы',tiktokId($_GET['form_id']??null)?$_GET['form_id']:'');
+        echo '<label><input type="checkbox" name="test_isolated" value="1" required>Форма не подключена к рекламе, Google Sheets или CRM</label><button>Подписаться и создать тестовый лид</button></form></details>';
+    }
+    tiktokDeliveryTestSchema();
+    $tests=$admin
+        ?sql('SELECT * FROM tiktok_delivery_tests WHERE app=? ORDER BY rowid DESC LIMIT 20',[$app])
+        :sql('SELECT * FROM tiktok_delivery_tests WHERE app=? AND owner=? ORDER BY rowid DESC LIMIT 20',[$app,$owner]);
+    foreach($tests as $test){
+        $states=['subscription_pending'=>'Подписка не подтверждена','lead_pending'=>'Тестовый лид не подтверждён','lead_created'=>'Тестовый лид создан'];
+        echo '<p>'.h($states[$test['state']].' · Форма '.$test['form']);
+        if($test['subscription']!=='')echo ' · Подписка '.h($test['subscription']);
+        if($test['lead']!=='')echo ' · Lead ID '.h($test['lead']);
+        echo '</p>';
+    }
     tiktokDeliverySchema();
     $rows=$admin
         ?sql('SELECT * FROM tiktok_delivery_probe WHERE app=? ORDER BY rowid DESC LIMIT 25',[$app])
@@ -90,4 +118,55 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         echo '<p>'.h(displayDate($row['received']).' · '.$data['result']).'</p><pre>'.h(json_encode($data,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_PRETTY_PRINT)).'</pre>';
     }
     echo '</div>';
+}
+
+function tiktokDeliveryTestSchema(): void {
+    db()->exec('CREATE TABLE IF NOT EXISTS tiktok_delivery_tests (
+        app TEXT NOT NULL, advertiser TEXT NOT NULL, form TEXT NOT NULL, owner TEXT NOT NULL,
+        state TEXT NOT NULL, subscription TEXT NOT NULL DEFAULT "", lead TEXT NOT NULL DEFAULT "",
+        PRIMARY KEY(app,advertiser,form)
+    )');
+}
+function tiktokDeliveryRunTest(string $owner,array $config,array $grants,string $advertiser,string $form,?callable $http=null): void {
+    if(!tiktokId($advertiser)||!tiktokId($form))throw new InvalidArgumentException('Укажите кабинет и ID отдельной тестовой формы.');
+    if(!tiktokDeliveryEnabled($config))throw new InvalidArgumentException('Администратор должен включить проверку доставки.');
+    $token=tiktokGrantToken($grants,$advertiser);
+    $app=$config['app_id'];
+    $key=[$app,$advertiser,$form];
+    $headers=['Access-Token: '.$token];
+    $source=['advertiser_id'=>$advertiser,'page_id'=>$form,'lead_source'=>'INSTANT_FORM'];
+    tiktokDeliveryTestSchema();
+    if(sql('SELECT 1 FROM tiktok_delivery_tests WHERE app=? AND advertiser=? AND form=?',$key)->fetchColumn()){
+        throw new InvalidArgumentException('Тест для этой формы уже запускался. Сверьте его состояние и журнал запросов.');
+    }
+    $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.http_build_query($source),null,$headers,$http);
+    if(($data['meta_data']['page_id']??null)!==$form||($data['meta_data']['page_name']??null)!=='Lead Bridge Test'){
+        throw new InvalidArgumentException('TikTok не подтвердил точный ID и имя отдельной формы Lead Bridge Test.');
+    }
+    opsRecheck();
+    $current=tiktokConfig();
+    if(($current['revision']??null)!==$config['revision']||!tiktokDeliveryEnabled($current)){
+        throw new InvalidArgumentException('Настройки проверки изменились.');
+    }
+    if(!sql('INSERT OR IGNORE INTO tiktok_delivery_tests(app,advertiser,form,owner,state) VALUES(?,?,?,?,?)',[
+        ...$key,$owner,'subscription_pending'
+    ])->rowCount())throw new InvalidArgumentException('Тест для этой формы уже запускался.');
+    $data=tiktokCall(TIKTOK_API.'/v1.3/subscription/subscribe/',[
+        'app_id'=>$app,'secret'=>$config['secret'],'subscribe_entity'=>'LEAD',
+        'callback_url'=>rtrim(setting('base_url'),'/').'/?tiktok=delivery',
+        'subscription_detail'=>$source+['access_token'=>$token]
+    ],[],$http);
+    $subscription=$data['subscription_id']??null;
+    if(!tiktokId($subscription))throw new InvalidArgumentException('TikTok не подтвердил ID подписки. Проверьте журнал.');
+    sql('UPDATE tiktok_delivery_tests SET state=?,subscription=? WHERE app=? AND advertiser=? AND form=?',[
+        'lead_pending',$subscription,...$key
+    ]);
+    if(!tiktokDeliveryEnabled(tiktokConfig()))throw new InvalidArgumentException('Проверочный приём выключен.');
+    $data=tiktokCall(TIKTOK_API.'/v1.3/page/lead/mock/create/',$source,$headers,$http);
+    $lead=$data['meta_data']['lead_id']??null;
+    if(!tiktokId($lead))throw new InvalidArgumentException('TikTok не подтвердил ID тестового лида. Проверьте журнал.');
+    sql('UPDATE tiktok_delivery_tests SET state=?,lead=? WHERE app=? AND advertiser=? AND form=?',[
+        'lead_created',$lead,...$key
+    ]);
+    audit('tiktok_delivery_test',$form);
 }

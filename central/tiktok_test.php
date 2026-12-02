@@ -189,3 +189,23 @@ check(str_contains($records[0]['data'],'route-first')&&!str_contains($records[0]
 tiktokDeliveryRecord('1234',json_encode(['page_id'=>$formId,'library_id'=>$library],JSON_THROW_ON_ERROR),'');
 check((int)sql("SELECT count(*) FROM tiktok_delivery_probe WHERE owner=''")->fetchColumn()===1,'event without cabinet is admin-only and stays unassigned');
 check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'delivery diagnostic never enqueues leads');
+
+setting('tiktok_delivery_probe','1234');
+$mockCalls=[];
+$mockHttp=static function($url,$body,$headers)use(&$mockCalls,$formId,$b){
+    $mockCalls[]=$url;
+    if(str_contains($url,'/lead/field/get/'))return reply(['meta_data'=>['page_id'=>$formId,'page_name'=>'Lead Bridge Test']]);
+    $request=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+    if(str_ends_with($url,'/subscription/subscribe/')){
+        check($request['subscribe_entity']==='LEAD'&&$request['subscription_detail']['page_id']===$formId
+            &&$request['subscription_detail']['advertiser_id']===$b,'subscription is limited to the exact test form');
+        return reply(['subscription_id'=>'9223372036854775991']);
+    }
+    check(str_ends_with($url,'/page/lead/mock/create/')&&$request['page_id']===$formId,'test lead is scoped to the isolated form');
+    return reply(['meta_data'=>['lead_id'=>'9223372036854775992']]);
+};
+tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp);
+check(count($mockCalls)===3,'verifies form then creates one subscription and one test lead');
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp),'duplicate test does not repeat outgoing requests');
+check(count($mockCalls)===3,'test mutation replay blocked before external calls');
+check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='lead_created','stores confirmed test lead state');

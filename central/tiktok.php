@@ -17,6 +17,10 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
     try{
         $path=parse_url($url,PHP_URL_PATH);
         parse_str(parse_url($url,PHP_URL_QUERY)??'',$query);
+        foreach(['advertiser_id','library_id','page_id'] as $key){
+            $value=$body[$key]??$body['subscription_detail'][$key]??null;
+            if(tiktokId($value))$query[$key]=$value;
+        }
         $event=['at'=>gmdate('c'),'path'=>$path,'result'=>$outcome,'ms'=>(int)((hrtime(true)-$started)/1000000)];
         foreach(['advertiser_id','library_id','page_id','page'] as $key){
             if(tiktokId($query[$key]??null))$event[$key]=$query[$key];
@@ -28,6 +32,7 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
         $requestId=$data['request_id']??null;
         if(is_string($requestId)&&preg_match('/^[a-f0-9]{16,64}$/Di',$requestId)
             &&!in_array($requestId,$body??[],true)&&!in_array('Access-Token: '.$requestId,$headers,true)
+            &&$requestId!==($body['subscription_detail']['access_token']??null)
             &&$requestId!==($data['data']['access_token']??null)){
             $event['request_id']=$requestId;
         }
@@ -276,6 +281,12 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 }
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
+    if($op==='tiktok_run_delivery_test'){
+        if(($_POST['test_isolated']??null)!=='1')throw new InvalidArgumentException('Подтвердите, что форма выделена для теста.');
+        $config=tiktokConfig();
+        tiktokDeliveryRunTest($user['id'],$config,tiktokGrants($user['id'],$config),required($_POST,'test_advertiser',40),required($_POST,'test_form',40));
+        redirect('?page=tiktok#tiktok-delivery');
+    }
     if($op==='tiktok_delivery_probe'){
         requireAdmin();
         $config=tiktokConfig();

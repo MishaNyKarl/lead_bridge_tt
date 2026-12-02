@@ -225,3 +225,14 @@ check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='subscript
 rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp),'adjusted request cannot run a second time');
 $failureLog=sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 1',['a'])->fetchColumn();
 check(str_contains($failureLog,'callback_url')&&!str_contains($failureLog,'hidden-info'),'specific failed field is logged without provider text');
+
+sql("UPDATE tiktok_delivery_tests SET state='lead_pending',subscription='9223372036854775991' WHERE app=? AND advertiser=? AND form=?",$sqlKey);
+$testGrant=[['ids'=>[$b],'token'=>'fixture-test-token','scope'=>['12020100']]];
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,$testGrant,$b,$formId,$mockHttp),'unknown lead outcome cannot be retried');
+tiktokJournal(TIKTOK_API.'/v1.3/page/lead/mock/create/',['advertiser_id'=>$b,'page_id'=>$formId],[],['code'=>200],['code'=>40001],'TikTok отказал в доступе к операции.',hrtime(true));
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,[['ids'=>[$b],'token'=>'fixture-old-token']],$b,$formId,$mockHttp),'current cabinet grant must contain Test Leads');
+$mockCalls=[];
+tiktokDeliveryRunTest('a',$config,$testGrant,$b,$formId,$mockHttp);
+check(count($mockCalls)===2&&str_ends_with($mockCalls[1],'/page/lead/mock/create/'),'resumes lead creation without subscribing again');
+check(sql('SELECT subscription FROM tiktok_delivery_tests')->fetchColumn()==='9223372036854775991','keeps original subscription');
+rejects(fn()=>tiktokDeliveryRunTest('a',$config,$testGrant,$b,$formId,$mockHttp),'confirmed resumed lead cannot be created again');

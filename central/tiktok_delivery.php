@@ -93,7 +93,7 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         $labels=[];
         foreach($ids as $id)$labels[$id]=isset($names[$id])?$names[$id].' · '.$id:$id;
         natcasesort($labels);
-        echo '<details><summary>Создать один тестовый лид</summary><p>Используйте отдельную форму Lead Bridge Test без рекламы и рабочих интеграций. Мост создаст подписку только на неё.</p>';
+        echo '<details><summary>Создать один тестовый лид</summary><p>Используйте отдельную форму Lead Bridge Test без рекламы и рабочих интеграций. Если TikTok отказал в создании лида с кодом 40001, проверьте разрешение Test Leads в приложении и обновите доступ к кабинету. После выдачи разрешения можно один раз продолжить тест с существующей подпиской.</p>';
         echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_run_delivery_test">';
         options('test_advertiser','Кабинет тестовой формы',$labels,tiktokId($_GET['advertiser']??null)?$_GET['advertiser']:'');
         input('test_form','Form ID тестовой формы',tiktokId($_GET['form_id']??null)?$_GET['form_id']:'');
@@ -104,11 +104,19 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         ?sql('SELECT * FROM tiktok_delivery_tests WHERE app=? ORDER BY rowid DESC LIMIT 20',[$app])
         :sql('SELECT * FROM tiktok_delivery_tests WHERE app=? AND owner=? ORDER BY rowid DESC LIMIT 20',[$app,$owner]);
     foreach($tests as $test){
-        $states=['subscription_pending'=>'Подписка не подтверждена','subscription_retry'=>'Подписка не подтверждена (запрос v1.18.3)','subscription_clean_url'=>'Подписка не подтверждена (адрес без параметров)','lead_pending'=>'Тестовый лид не подтверждён','lead_created'=>'Тестовый лид создан'];
+        $states=['subscription_pending'=>'Подписка не подтверждена','subscription_retry'=>'Подписка не подтверждена (запрос v1.18.3)','subscription_clean_url'=>'Подписка не подтверждена (адрес без параметров)','lead_pending'=>'Тестовый лид не подтверждён','lead_retry_pending'=>'Повторный запрос тестового лида отправлен, результат не подтверждён','lead_created'=>'Тестовый лид создан'];
         echo '<p>'.h($states[$test['state']].' · Форма '.$test['form']);
         if($test['subscription']!=='')echo ' · Подписка '.h($test['subscription']);
         if($test['lead']!=='')echo ' · Lead ID '.h($test['lead']);
         echo '</p>';
+        if($test['state']==='lead_pending'&&$test['owner']===$owner){
+            $scope=tiktokDeliveryTestScope($grants,$test['advertiser']);
+            echo '<p>'.match($scope){
+                true=>'OAuth подтвердил Test Leads для кабинета.',
+                false=>'В выданных OAuth разрешениях кабинета отсутствует Test Leads.',
+                null=>'TikTok не предоставил список OAuth разрешений для кабинета.'
+            }.'</p>';
+        }
     }
     tiktokDeliverySchema();
     $rows=$admin
@@ -142,6 +150,26 @@ function tiktokDeliveryRejectedFirstAttempt(string $owner,array $key,bool $urlOn
     }
     return false;
 }
+function tiktokDeliveryTestScope(array $grants,string $advertiser): ?bool {
+    foreach($grants as $grant){
+        if(in_array($advertiser,$grant['ids'],true)){
+            return isset($grant['scope'])?in_array('12020100',$grant['scope'],true):null;
+        }
+    }
+    return null;
+}
+function tiktokDeliveryMayResumeLead(string $owner,array $key,array $grants): bool {
+    if(tiktokDeliveryTestScope($grants,$key[1])!==true)return false;
+    if(!sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tiktok_requests'")->fetchColumn())return false;
+    foreach(sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 100',[$owner]) as $row){
+        $event=json_decode($row['data'],true,16,JSON_THROW_ON_ERROR);
+        if(($event['path']??null)!=='/open_api/v1.3/page/lead/mock/create/'
+            ||[$event['app_id']??null,$event['advertiser_id']??null,$event['page_id']??null]!==$key)continue;
+        return ($event['code']??null)===40001&&in_array($event['http']??null,[200,401,403],true)
+            &&$event['result']==='TikTok отказал в доступе к операции.';
+    }
+    return false;
+}
 function tiktokDeliveryRunTest(string $owner,array $config,array $grants,string $advertiser,string $form,?callable $http=null): void {
     if(!tiktokId($advertiser)||!tiktokId($form))throw new InvalidArgumentException('Укажите кабинет и ID отдельной тестовой формы.');
     if(!tiktokDeliveryEnabled($config))throw new InvalidArgumentException('Администратор должен включить проверку доставки.');
@@ -151,11 +179,16 @@ function tiktokDeliveryRunTest(string $owner,array $config,array $grants,string 
     $headers=['Access-Token: '.$token];
     $source=['advertiser_id'=>$advertiser,'page_id'=>$form,'lead_source'=>'INSTANT_FORM'];
     tiktokDeliveryTestSchema();
-    $previous=sql('SELECT owner,state FROM tiktok_delivery_tests WHERE app=? AND advertiser=? AND form=?',$key)->fetch();
+    $previous=sql('SELECT owner,state,subscription FROM tiktok_delivery_tests WHERE app=? AND advertiser=? AND form=?',$key)->fetch();
     $priorState=$previous['state']??'';
     $retry=$previous&&$previous['owner']===$owner&&in_array($priorState,['subscription_pending','subscription_retry'],true)
         &&tiktokDeliveryRejectedFirstAttempt($owner,$key,$priorState==='subscription_retry');
-    if($previous&&!$retry){
+    $resume=$priorState==='lead_pending'&&$previous['owner']===$owner&&tiktokId($previous['subscription'])
+        &&tiktokDeliveryMayResumeLead($owner,$key,$grants);
+    if($previous&&!$retry&&!$resume){
+        if($priorState==='lead_pending'&&$previous['owner']===$owner){
+            throw new InvalidArgumentException('Подписка сохранена. Продолжение доступно после явного отказа 40001 и выдачи разрешения Test Leads этому кабинету. Проверьте журнал.');
+        }
         throw new InvalidArgumentException('Тест для этой формы уже запускался. Сверьте его состояние и журнал запросов.');
     }
     $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.http_build_query($source),null,$headers,$http);
@@ -167,22 +200,28 @@ function tiktokDeliveryRunTest(string $owner,array $config,array $grants,string 
     if(($current['revision']??null)!==$config['revision']||!tiktokDeliveryEnabled($current)){
         throw new InvalidArgumentException('Настройки проверки изменились.');
     }
-    $claimed=$retry
-        ?sql("UPDATE tiktok_delivery_tests SET state='subscription_clean_url' WHERE app=? AND advertiser=? AND form=? AND owner=? AND state=?",[...$key,$owner,$priorState])
-        :sql('INSERT OR IGNORE INTO tiktok_delivery_tests(app,advertiser,form,owner,state) VALUES(?,?,?,?,?)',[
-            ...$key,$owner,'subscription_clean_url'
-        ]);
+    if($resume){
+        $claimed=sql("UPDATE tiktok_delivery_tests SET state='lead_retry_pending' WHERE app=? AND advertiser=? AND form=? AND owner=? AND state='lead_pending'",[...$key,$owner]);
+    }else{
+        $claimed=$retry
+            ?sql("UPDATE tiktok_delivery_tests SET state='subscription_clean_url' WHERE app=? AND advertiser=? AND form=? AND owner=? AND state=?",[...$key,$owner,$priorState])
+            :sql('INSERT OR IGNORE INTO tiktok_delivery_tests(app,advertiser,form,owner,state) VALUES(?,?,?,?,?)',[
+                ...$key,$owner,'subscription_clean_url'
+            ]);
+    }
     if(!$claimed->rowCount())throw new InvalidArgumentException('Тест для этой формы уже запускался.');
-    $data=tiktokCall(TIKTOK_API.'/v1.3/subscription/subscribe/',[
-        'app_id'=>$app,'secret'=>$config['secret'],'subscribe_entity'=>'LEAD',
-        'callback_url'=>tiktokDeliveryUrl(),
-        'subscription_detail'=>['advertiser_id'=>$advertiser,'page_id'=>$form,'access_token'=>$token]
-    ],[],$http);
-    $subscription=$data['subscription_id']??null;
-    if(!tiktokId($subscription))throw new InvalidArgumentException('TikTok не подтвердил ID подписки. Проверьте журнал.');
-    sql('UPDATE tiktok_delivery_tests SET state=?,subscription=? WHERE app=? AND advertiser=? AND form=?',[
-        'lead_pending',$subscription,...$key
-    ]);
+    if(!$resume){
+        $data=tiktokCall(TIKTOK_API.'/v1.3/subscription/subscribe/',[
+            'app_id'=>$app,'secret'=>$config['secret'],'subscribe_entity'=>'LEAD',
+            'callback_url'=>tiktokDeliveryUrl(),
+            'subscription_detail'=>['advertiser_id'=>$advertiser,'page_id'=>$form,'access_token'=>$token]
+        ],[],$http);
+        $subscription=$data['subscription_id']??null;
+        if(!tiktokId($subscription))throw new InvalidArgumentException('TikTok не подтвердил ID подписки. Проверьте журнал.');
+        sql('UPDATE tiktok_delivery_tests SET state=?,subscription=? WHERE app=? AND advertiser=? AND form=?',[
+            'lead_pending',$subscription,...$key
+        ]);
+    }
     if(!tiktokDeliveryEnabled(tiktokConfig()))throw new InvalidArgumentException('Проверочный приём выключен.');
     $data=tiktokCall(TIKTOK_API.'/v1.3/page/lead/mock/create/',$source,$headers,$http);
     $lead=$data['meta_data']['lead_id']??null;

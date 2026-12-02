@@ -330,3 +330,28 @@ check(receivePostback(array_replace($callback,['partner'=>'other-partner','key'=
     'another partner account cannot update the TikTok lead');
 check(receivePostback($callback)['applied']&&$loadLead()['partner_status']==='approved'&&$loadLead()['stage']==='sent',
     'partner postback matches the original account and updates CRM status independently of delivery');
+
+$previewCalls=0;
+$previewHttp=static function($url,$body,$headers)use(&$previewCalls,$claim){
+    $previewCalls++;
+    check($url===TIKTOK_API.'/v1.3/page/lead/mock/get/?advertiser_id='.$claim['advertiser_id']
+        .'&page_id='.$claim['page_id'].'&lead_source=INSTANT_FORM','preview fetches only the confirmed test form');
+    check($body===null&&$headers===['Access-Token: token-two'],'preview uses read-only API and the owner’s current token');
+    return reply(['meta_data'=>['lead_id'=>$claim['lead_id'],'page_id'=>$claim['page_id']],
+        'lead_data'=>'{"name":"fixture-private-name","phone_number":"1234"}']);
+};
+$beforePreview=sql('SELECT count(*) FROM leads')->fetchColumn();
+tiktokPreviewTick($previewHttp);
+tiktokPreviewTick($previewHttp);
+check($previewCalls===1,'confirmed webhook triggers one automatic preview');
+$savedPreview=sql('SELECT report FROM tiktok_test_previews')->fetchColumn();
+$preview=json_decode($savedPreview,true,16,JSON_THROW_ON_ERROR);
+check($preview['read']==='confirmed'&&$preview['phone']==='invalid'&&$preview['routing']==='fixture_ready',
+    'preview separates rejected mock phone from the route check');
+check(!str_contains($savedPreview,'fixture-private-name')&&!str_contains($savedPreview,'1234'),'preview omits the answers');
+rejects(fn()=>tiktokPreviewMutation('b',$config,$b,$formId,$claim['lead_id'],'',$previewHttp),'buyer cannot inspect another owner’s test');
+rejects(fn()=>tiktokPreviewMutation('a',$config,$b,$formId,$claim['lead_id'],'route-second',$previewHttp),'buyer cannot select another owner’s route');
+$boundBefore=tiktokBindings('a','1234');
+tiktokPreviewMutation('a',$config,$b,$formId,$claim['lead_id'],'route-first',$previewHttp);
+check($previewCalls===2&&tiktokBindings('a','1234')===$boundBefore,'manual preview checks the selected route without changing bindings');
+check(sql('SELECT count(*) FROM leads')->fetchColumn()===$beforePreview,'both preview paths leave the dispatch queue alone');

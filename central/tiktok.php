@@ -288,6 +288,11 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 }
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
+    if($op==='tiktok_preview_test'){
+        tiktokPreviewMutation($user['id'],tiktokConfig(),required($_POST,'preview_advertiser',40),
+            required($_POST,'preview_form',40),required($_POST,'preview_lead',40),clean($_POST['preview_route']??'',80));
+        redirect('?page=tiktok#tiktok-delivery');
+    }
     if($op==='tiktok_run_delivery_test'){
         if(($_POST['test_isolated']??null)!=='1')throw new InvalidArgumentException('Подтвердите, что форма выделена для теста.');
         $config=tiktokConfig();

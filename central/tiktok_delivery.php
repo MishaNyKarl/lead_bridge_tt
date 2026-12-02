@@ -198,6 +198,11 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         echo '<label><input type="checkbox" name="test_isolated" value="1" required>Форма не подключена к рекламе, Google Sheets или CRM</label><button>Подписаться и создать тестовый лид</button></form></details>';
     }
     tiktokDeliveryTestSchema();
+    tiktokPreviewSchema();
+    $routes=[];
+    foreach(uiEntities('route') as $id=>$route){
+        if(ownerOf($id)===$owner&&!routeDeleted($id))$routes[$id]=$route['name'];
+    }
     $tests=$admin
         ?sql('SELECT * FROM tiktok_delivery_tests WHERE app=? ORDER BY rowid DESC LIMIT 20',[$app])
         :sql('SELECT * FROM tiktok_delivery_tests WHERE app=? AND owner=? ORDER BY rowid DESC LIMIT 20',[$app,$owner]);
@@ -207,6 +212,9 @@ function tiktokDeliveryCard(string $owner,array $config): void {
         if($test['subscription']!=='')echo ' · Подписка '.h($test['subscription']);
         if($test['lead']!=='')echo ' · Lead ID '.h($test['lead']);
         echo '</p>';
+        if($test['state']==='lead_created'){
+            tiktokPreviewCard($test,$routes,$test['owner']===$owner&&tiktokDeliveryEnabled($config));
+        }
         if($test['state']==='lead_pending'&&$test['owner']===$owner){
             $scope=tiktokDeliveryTestScope($grants,$test['advertiser']);
             echo '<p>'.match($scope){

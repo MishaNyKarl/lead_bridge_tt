@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.18.0';
+const BRIDGE_VERSION = '1.18.1';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -74,6 +74,7 @@ require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
 require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
 require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
+require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__
 function clean(mixed $v,int $max=250): string { if (!is_string($v)||strlen($v)>$max||preg_match('/[\x00-\x1F\x7F]/',$v)) throw new InvalidArgumentException('Некорректное текстовое поле'); return trim($v); }
 function required(array $a,string $k,int $max=250): string { $v=clean($a[$k]??'',$max); if($v==='') throw new InvalidArgumentException('Заполните поле: '.$k); return $v; }
 function publicUrl(string $url): string {
@@ -517,6 +518,11 @@ function buyerManual(): void {
 <dialog id="buyer-help" aria-labelledby="help-title">
   <div class="help-header"><div><h2 id="help-title">Руководство баера</h2><span class="muted">От подключения трекера до первого лида</span></div><button type="button" id="help-close" class="secondary" aria-label="Закрыть руководство" autofocus>✕</button></div>
   <div class="help-content">
+    <fieldset class="help-modes"><legend>Источник лидов</legend>
+      <label><input type="radio" name="help-source" value="sheets" aria-controls="help-sheets" checked> Google Sheets</label>
+      <label><input type="radio" name="help-source" value="api" aria-controls="help-api"> TikTok API</label>
+    </fieldset>
+    <section id="help-sheets">
 HTML;
     googleBuyerSteps();echo '<details><summary>Подробные настройки, ошибки и прежний способ</summary>';googleManual();
     echo <<<'HTML'
@@ -560,10 +566,19 @@ HTML;
     <ul><li><strong>QUEUED</strong> — заявка сохранена, ожидает обработки.</li><li><strong>SENT</strong> — ПП подтвердила приём. Это ещё не апрув.</li><li><strong>REVIEW</strong> — нужна сверка ошибки в журнале; не создавайте новую строку с другим ID для повторной отправки.</li><li><strong>RETRY</strong> — повторная проверка с тем же Lead ID; при сохранённой квитанции проверяется уже существующая заявка.</li></ul>
     <p>Если TikTok Lead Status пустой — проверьте доставку постбэка на мост и состояние синхронизации листа. Строки SENT получают статусы ПП без повторной отправки заявки. Для старых лидов запросите повтор постбэка в ПП. Если заявка есть в ПП, а конверсии нет в Binom — проверьте отдельный постбэк ПП → Binom.</p>
     </details>
-    <details><summary>Прямое подключение TikTok</summary>
-      <p>Администратор сохраняет App ID и App Secret в «Настройки → Приложение TikTok». Адрес возврата указан там же. После одобрения приложения откройте «TikTok → Подключить TikTok» и подтвердите доступ к нужным рекламным кабинетам. Мост добавит все кабинеты, которые вернул TikTok. Для другого набора кабинетов нажмите «Добавить кабинеты или обновить доступ».</p>
-      <p>Нажмите «Обновить названия кабинетов», чтобы видеть в списке название рядом с ID. Выберите кабинет и нажмите «Загрузить формы». Для общей формы Business Center нажмите «Найти библиотеки Business Center» и выберите библиотеку. Если ID библиотеки известен, его можно ввести вручную. Мост прочитает библиотеку через сохранённый доступ выбранного кабинета. Карточка «Последняя авторизация TikTok» хранит время, этап и доступные коды ошибки после обновления страницы. Чтобы проверить форму, которой нет в списке, введите её Form ID и нажмите «Проверить Form ID». Для общей формы также укажите библиотеку. Результаты запросов и выданные OAuth-разрешения доступны в «Журнале запросов TikTok». В «Проверке маршрутизации» сохраните отдельную привязку общей формы для каждого кабинета, запустите синтетическую проверку и скачайте JSON. Подписки и отправка статусов ещё не подключены.</p>
-    </details>
+    </section>
+    <section id="help-api" hidden>
+      <h3>Подготовьте связку</h3>
+      <p>В «Трекеры» сохраните Click URL и API key Binom. В «Партнёрки» подключите аккаунт и настройте постбэк по инструкции в его карточке. В «Связки» выберите трекер, партнёрку, кампанию и оффер.</p>
+      <h3>Подключите кабинеты и формы</h3>
+      <ol>
+        <li>Администратор сохраняет App ID и App Secret в «Настройки → Приложение TikTok». В разделе «TikTok» нажмите «Подключить TikTok» и подтвердите доступ к кабинетам.</li>
+        <li>Выберите кабинет. Для общей формы откройте «Найти библиотеки Business Center» или введите ID библиотеки. Введите точный Form ID и нажмите «Проверить Form ID».</li>
+        <li>В «Проверке маршрутизации» сохраните привязку формы и библиотеки к связке для каждого кабинета. Запустите проверку и проверьте новую заявку, повтор и случай без кабинета. Последний отчёт можно скачать в JSON.</li>
+      </ol>
+      <h3>Проверьте доставку</h3>
+      <p>Администратор включает «Проверку доставки TikTok» и берёт из неё Callback URL для проверки подписки на тестовом источнике. Для подписанного события здесь будут видны безопасные ID, результат сопоставления и Request ID. Отправка в Binom, партнёрку и обратные статусы TikTok для прямого подключения пока недоступны. Для действующего трафика используйте настроенный источник Google Sheets.</p>
+    </section>
   </div>
 </dialog>
 HTML;
@@ -647,6 +662,7 @@ function panel(): void {
     }
     if($auth&&$page==='setup'&&($_GET['download']??'')==='script'){header('Content-Type: text/plain; charset=utf-8');header('Content-Disposition: attachment; filename="LeadBridge.gs"');echo base64_decode('__SCRIPT_BASE64__');return;}
     ?><!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lead Bridge · <?=h($titles[$page])?></title><?=uiFavicon()?><style>
+    .help-modes{display:flex;gap:12px;border:0;padding:0;margin:0 0 16px}.help-modes label{display:flex;align-items:center;gap:7px;padding:8px 14px;border:1px solid #cdd7e3;border-radius:20px;margin:0;cursor:pointer}.help-modes label:has(input:checked){background:#e8efff;border-color:#7598f2}.help-modes input{width:auto;margin:0}
     [hidden]{display:none!important}#apps-script{min-height:260px}*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#15223a;font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}a{color:#285ddd;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:228px;background:#13243c;color:#fff;padding:30px 22px}.brand{font-size:23px;font-weight:750;letter-spacing:-.7px}.brand span{color:#70d8c5}.sub{color:#9eb0c8;font-size:12px;margin:3px 0 34px}nav a{display:block;padding:11px 14px;border-radius:9px;color:#bdc9d9;margin:5px 0}nav a.active{background:#254363;color:#fff}main{margin-left:228px;padding:36px 44px;max-width:1500px}h1{font-size:30px;letter-spacing:-.8px;margin:0 0 5px}h2{font-size:19px;margin:0 0 18px}.muted{color:#718096}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat strong{display:block;font-size:32px;margin:8px 0}.stat{margin-bottom:24px}label{display:block;font-size:13px;font-weight:600;margin-bottom:16px}input,select,textarea{display:block;width:100%;font:inherit;color:#15223a;border:1px solid #cdd7e3;border-radius:8px;padding:11px 12px;margin-top:7px;background:white}input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}button,.button{display:inline-block;border:0;border-radius:8px;background:#265edb;color:white;padding:11px 17px;font:600 14px system-ui;cursor:pointer}.secondary{background:#edf2fa;color:#28518b}.danger{background:#f9e4e4;color:#ab3838}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:14px 10px;border-bottom:1px solid #edf0f5;vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#6d7e95}.badge{display:inline-block;border-radius:20px;background:#edf2f9;color:#5d6c83;padding:4px 10px;font-size:12px}.good{background:#e1f5ed;color:#147454}.warn{background:#fff1d6;color:#946418}.error{background:#ffe9e8;color:#a73333;padding:14px;border-radius:8px;margin-bottom:20px}.success{background:#e1f5ed;padding:14px;border-radius:8px;margin-bottom:20px}code,pre{font:12px/1.6 ui-monospace,Consolas,monospace}pre{white-space:pre-wrap;word-break:break-word;background:#f3f6fa;padding:16px;border-radius:8px}.scroll{overflow:auto}.login{max-width:440px;margin:12vh auto;padding:0}.login h1{margin-bottom:22px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.actions form{margin:0}details{margin:12px 0}summary{cursor:pointer;color:#285ddd}.foot{font-size:12px;color:#8795a9;margin-top:30px}@media(max-width:900px){aside{position:static;width:auto;padding:18px}nav{display:flex;flex-wrap:wrap}.sub{margin:0}nav a{padding:6px 9px}main{margin:0;padding:20px}.stats,.grid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.stats,.grid{grid-template-columns:1fr}.top{display:block}.card{padding:17px}}
 
     [data-copy],[data-download]{position:relative;isolation:isolate;transition:transform .15s ease,background-color .2s ease;white-space:nowrap}
@@ -750,6 +766,12 @@ function panel(): void {
     document.querySelectorAll('[data-tip]').forEach(function(button){button.addEventListener('mouseenter',function(){showTip(button);});button.addEventListener('focus',function(){showTip(button);});button.addEventListener('mouseleave',function(){tipTimer=setTimeout(closeTip,120);});button.addEventListener('blur',closeTip);button.addEventListener('click',function(event){event.preventDefault();event.stopPropagation();showTip(button);});});
     tip.addEventListener('mouseenter',function(){clearTimeout(tipTimer);});tip.addEventListener('mouseleave',closeTip);document.addEventListener('keydown',function(event){if(event.key==='Escape')closeTip();});window.addEventListener('resize',closeTip);window.addEventListener('scroll',closeTip,true);document.addEventListener('click',function(event){if(!event.target.closest('[data-tip]')&&!tip.contains(event.target))closeTip();});
     var helpDialog=document.getElementById('buyer-help'),helpOpen=document.getElementById('help-open');
+    helpDialog.querySelectorAll('[name="help-source"]').forEach(function(mode){
+        mode.addEventListener('change',function(){
+            document.getElementById('help-sheets').hidden=mode.value!=='sheets';
+            document.getElementById('help-api').hidden=mode.value!=='api';
+        });
+    });
     helpOpen.addEventListener('click',function(){helpDialog.showModal();helpDialog.scrollTop=0;document.body.classList.add('help-visible');});
     document.getElementById('help-close').addEventListener('click',function(){helpDialog.close();});
     helpDialog.addEventListener('close',function(){document.body.classList.remove('help-visible');helpOpen.focus();});
@@ -804,6 +826,7 @@ function main(): void {
     if(($_GET['google']??'')==='callback'&&$_SERVER['REQUEST_METHOD']==='GET')googleLanding();
     if(($_GET['tiktok']??'')==='callback'&&$_SERVER['REQUEST_METHOD']==='GET')tiktokLanding();
     if(isset($_GET['postback']))postback();
+    if(($_GET['tiktok']??null)==='delivery')tiktokDeliveryEndpoint();
     if(isset($_GET['health']))jsonReply(['status'=>'online','version'=>BRIDGE_VERSION]);
     if($_SERVER['REQUEST_METHOD']==='POST'&&str_starts_with(strtolower($_SERVER['CONTENT_TYPE']??''),'application/json'))api();
     if(!in_array($_SERVER['REQUEST_METHOD'],['GET','POST'])){http_response_code(405);return;}panel();

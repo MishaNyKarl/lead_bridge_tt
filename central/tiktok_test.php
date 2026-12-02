@@ -173,3 +173,19 @@ check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'simulation 
 sql('UPDATE entities SET owner=? WHERE id=?',['b','route-second']);
 $report=tiktokRoutingReport('a','1234',$grants,tiktokBindings('a','1234'));
 check($report['cases'][3]['result']==='blocked'&&$report['cases'][3]['route']===null,'transferred route blocks a saved test binding');
+
+$event=json_encode(['client_key'=>'1234','content'=>json_encode([
+    'advertiser_id'=>$b,'page_id'=>$formId,'lead_id'=>'9223372036854775990','phone'=>'fixture-private'
+],JSON_THROW_ON_ERROR)],JSON_THROW_ON_ERROR);
+$now=time();$signature='t='.$now.',s='.hash_hmac('sha256',$now.'.'.$event,'fixture-secret');
+check(tiktokDeliverySigned($event,$signature,'fixture-secret',$now),'accepts valid TikTok signature');
+check(!tiktokDeliverySigned($event.' ',$signature,'fixture-secret',$now),'rejects modified webhook body');
+check(!tiktokDeliverySigned($event,$signature,'fixture-secret',$now+301),'rejects stale TikTok signature');
+tiktokDeliveryRecord('1234',$event,'20261201163727F28FFD71AF3692E6E522');
+tiktokDeliveryRecord('1234',$event,'20261201163727F28FFD71AF3692E6E522');
+$records=sql('SELECT owner,data FROM tiktok_delivery_probe')->fetchAll();
+check(count($records)===1&&$records[0]['owner']==='a','repeat webhook does not create another diagnostic');
+check(str_contains($records[0]['data'],'route-first')&&!str_contains($records[0]['data'],'fixture-private'),'records only routing metadata');
+tiktokDeliveryRecord('1234',json_encode(['page_id'=>$formId,'library_id'=>$library],JSON_THROW_ON_ERROR),'');
+check((int)sql("SELECT count(*) FROM tiktok_delivery_probe WHERE owner=''")->fetchColumn()===1,'event without cabinet is admin-only and stays unassigned');
+check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'delivery diagnostic never enqueues leads');

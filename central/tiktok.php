@@ -276,6 +276,17 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 }
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
+    if($op==='tiktok_delivery_probe'){
+        requireAdmin();
+        $config=tiktokConfig();
+        if(!$config)throw new InvalidArgumentException('Приложение TikTok не настроено.');
+        $enabled=required($_POST,'enabled',1);
+        if(!in_array($enabled,['0','1'],true))throw new InvalidArgumentException('Некорректный режим проверки.');
+        opsRecheck();
+        setting('tiktok_delivery_probe',$enabled==='1'?$config['app_id']:'');
+        audit('tiktok_delivery_probe_'.$enabled);
+        redirect('?page=tiktok#tiktok-delivery');
+    }
     if($op==='tiktok_config'){
         requireAdmin();
         $id=required($_POST,'tiktok_app_id',40);
@@ -339,6 +350,7 @@ function tiktokPage(): void {
     echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_connect"><button>'.($grants?'Добавить кабинеты или обновить доступ':'Подключить TikTok').'</button></form>';
     if(!$grants){
         echo '</div>';
+        tiktokDeliveryCard($user['id'],$config);
         return;
     }
     $accounts=array_merge(...array_column($grants,'ids'));
@@ -358,6 +370,7 @@ function tiktokPage(): void {
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
     tiktokRoutingCard($user['id'],$config['app_id'],$labels,$id);
+    tiktokDeliveryCard($user['id'],$config);
     if(($_GET['check_form']??null)==='1'){
         tiktokFormCheckCard($config['app_id'],$grants,$requested,$formId,$library);
         tiktokDisconnectForm();

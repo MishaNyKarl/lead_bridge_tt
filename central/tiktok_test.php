@@ -131,3 +131,13 @@ $namesFetch=static function($url,$body,$headers)use($b,$c){
     return reply(['list'=>[['advertiser_id'=>$c,'library_name'=>'Cabinet 3'],['library_name'=>'Unmapped']]]);
 };
 check(tiktokAccountNames($grants[1],$namesFetch)===[$b=>'Cabinet 2',$c=>'Cabinet 3'],'only authorized advertisers get labels from TikTok');
+
+$formId='9223372036854775999';
+$formFieldsFetch=static function($url,$body,$headers)use($b,$formId){
+    check($url===TIKTOK_API.'/v1.3/page/field/get/?advertiser_id='.$b.'&page_id='.$formId,'form check sends exact advertiser and form IDs');
+    check($body===null&&$headers===['Access-Token: token-two'],'form check is read-only and uses the selected grant');
+    return reply(['fields'=>'["Phone"]']);
+};
+check(tiktokReadFormFields($grants,$b,$formId,$formFieldsFetch),'form with returned fields is readable');
+check(!tiktokReadFormFields($grants,$b,$formId,fn()=>reply(['fields'=>'[]'])),'success envelope without fields does not prove access');
+rejects(fn()=>tiktokReadFormFields($grants,'333333',$formId,$formFieldsFetch),'form check rejects foreign cabinet before calling provider');

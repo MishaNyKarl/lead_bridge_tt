@@ -368,7 +368,7 @@ rejects(fn()=>tiktokIntakeSave($config,'a',$grants,array_replace($sourceInput,['
 tiktokIntakeSave($config,'a',$grants,$sourceInput,$sourceFields);
 $sourceId=(int)sql('SELECT id FROM tiktok_sources')->fetchColumn();
 $workingLead='9223372036854775961';
-$workingHint=['leadPayload'=>json_encode(['advertiserId'=>$b,'formId'=>$sourceForm,'leadId'=>$workingLead],JSON_THROW_ON_ERROR),'phone_number'=>'untrusted'];
+$workingHint=['leadPayload'=>json_encode(['advertiserId'=>$b,'pageId'=>$sourceForm,'id'=>$workingLead],JSON_THROW_ON_ERROR),'phone_number'=>'untrusted'];
 check(tiktokIntakeHint('1234',$workingHint)===null,'prepared source cannot accept notifications');
 $subscriptionId='9223372036854775962';
 $subscribeCalls=0;
@@ -382,6 +382,7 @@ $subscribe=static function($url,$body,$headers)use($b,$sourceForm,$subscriptionI
 rejects(fn()=>tiktokIntakeEnable($config,'b',$sourceId,$subscribe),'another buyer cannot activate this source');
 tiktokIntakeEnable($config,'a',$sourceId,$subscribe);
 check($subscribeCalls===1&&tiktokIntakeSource($config,'a',$sourceId)['state']==='active','a confirmed subscription enables intake');
+check(tiktokIntakeHint('1234',$workingHint+['id'=>'42'])===null,'multiple generic IDs are ambiguous');
 check(tiktokIntakeHint('1234',$workingHint)===true&&tiktokIntakeHint('1234',$workingHint)===true
     &&(int)sql('SELECT COUNT(*) FROM tiktok_inbox')->fetchColumn()===1,'webhook deduplicates hints before API reads');
 $readCalls=0;
@@ -391,7 +392,7 @@ $workingRead=static function($url,$body,$headers)use($b,$sourceForm,$workingLead
     check(str_contains($url,'/v1.3/lead/get/')&&$query['advertiser_id']===$b&&$query['page_id']===$sourceForm
         &&$query['lead_id']===$workingLead&&$body===null&&$headers===['Access-Token: token-two'],'intake reads exact lead using the buyer grant');
     return reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$workingLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
-        'lead_data'=>'{"name":"Fixture","mobile":"+12025550123"}']);
+        'lead_data'=>'{"name":"Fixture","mobile":"001 (202) 555-0123"}']);
 };
 tiktokIntakeTick($workingRead);
 tiktokIntakeTick($workingRead);

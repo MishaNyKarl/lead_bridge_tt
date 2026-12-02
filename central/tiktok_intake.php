@@ -105,7 +105,7 @@ function tiktokIntakeContext(array $packet,int $depth=0): array {
     if($depth===8)return [];
     $part=[];
     $nested=[];
-    $aliases=['advertiserid'=>'advertiser_id','pageid'=>'page_id','formid'=>'form_id','leadid'=>'lead_id',
+    $aliases=['advertiserid'=>'advertiser_id','pageid'=>'page_id','formid'=>'form_id','leadid'=>'lead_id','id'=>'generic_id',
         'libraryid'=>'library_id','subscriptionid'=>'subscription_id','adid'=>'ad_id'];
     foreach($packet as $key=>$value){
         $alias=$aliases[strtolower(str_replace(['_','-'],'',(string)$key))]??null;
@@ -117,7 +117,14 @@ function tiktokIntakeContext(array $packet,int $depth=0): array {
         }
         if(is_array($value))$nested[]=tiktokIntakeContext($value,$depth+1);
     }
-    return array_merge_recursive($part,...$nested);
+    $context=array_merge_recursive($part,...$nested);
+    if($depth===0){
+        // The observed Marketing API envelope calls the lead identifier "id".
+        // Leave multiple values for the caller to reject as ambiguous.
+        if(!isset($context['lead_id'])&&isset($context['generic_id']))$context['lead_id']=$context['generic_id'];
+        unset($context['generic_id']);
+    }
+    return $context;
 }
 function tiktokIntakeHint(string $app,array $packet,string $logId=''): ?bool {
     if(isset($packet['client_key'])&&(string)$packet['client_key']!==$app)return null;
@@ -182,8 +189,12 @@ function tiktokIntakePayload(array $source,string $lead,array $data): array {
     $answers=$data['lead_data']??null;
     if(is_string($answers))$answers=json_decode($answers,true,32,JSON_THROW_ON_ERROR|JSON_BIGINT_AS_STRING);
     if(!is_array($answers)||array_is_list($answers))throw new InvalidArgumentException('TikTok вернул ответы в неизвестном формате.');
+    $phone=$answers[$source['phone_field']]??'';
+    if(is_string($phone)&&preg_match('/^\+?[0-9][0-9 ()-]*$/D',trim($phone))){
+        $phone='+'.preg_replace('/^00/','',preg_replace('/[^0-9]/','',$phone));
+    }
     $payload=['lead_id'=>$lead,'form_id'=>$source['form'],'advertiser_id'=>$source['advertiser'],
-        'name'=>$answers[$source['name_field']]??'','phone'=>$answers[$source['phone_field']]??''];
+        'name'=>$answers[$source['name_field']]??'','phone'=>$phone];
     foreach(['campaign_id','ad_id','adgroup_id'] as $field){
         $payload[$field]=tiktokIntakeId($meta[$field]??null);
     }

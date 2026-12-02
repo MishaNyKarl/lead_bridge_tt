@@ -17,6 +17,13 @@ foreach(['a','b'] as $k){
  $lead=enqueue('route_'.$k,$r,['lead_id'=>$k==='a'?'111111111':'222222222','phone'=>'+254700000001','name'=>'CONTACT_'.$k]);
  stage($lead['receipt'],'sent',['click_id'=>'CLICK_'.$k,'partner_id'=>'REF_'.$k,'response'=>seal(['body'=>'PRIVATE_RESPONSE_'.$k])]);
 }
+tiktokIntakeSchema();
+foreach(['a'=>'duplicate','b'=>'queued'] as $k=>$state){
+ sql("INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state)
+      VALUES('123',?,?,'456','',?,'name','phone_number','active')",['buyer_'.$k,$k==='a'?'10':'20','route_'.$k]);
+ sql('INSERT INTO tiktok_inbox(source,lead,received,next_at,state) VALUES(last_insert_rowid(),?,0,0,?)',
+     [$k==='a'?'111111111':'222222222',$state]);
+}
 ''',encoding='utf8')
 subprocess.run(['php',str(fixture),str(root/'action.php')],env=env,check=True)
 sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
@@ -85,6 +92,13 @@ try:
   assert_ok(admin.req('?page='+kind+'&edit='+kind+'_b')[0]==200,'admin sees '+kind)
  assert_ok(a.req('?page=users')[0]==403,'accounts page admin only')
  assert_ok('Последние действия' not in a.req('?page=settings')[1],'global audit hidden')
+ page=a.req('?page=leads&state=sent&sort=external_id&dir=asc')[1]
+ assert_ok('<th scope="col">Источник</th>' in page and '>Google Sheets</span>' in page
+           and '>TikTok API</span>' not in page and '222222222' not in page,
+           'duplicate TikTok notification preserves Sheets source and journal ownership')
+ page=b.req('?page=leads')[1]
+ assert_ok('class="badge source-tiktok">TikTok API</span>' in page and '111111111' not in page,
+           'TikTok worker queue entry marks lead as TikTok API in the journal')
  conn=sqlite3.connect(work/'bridge.sqlite');ids=dict(conn.execute('SELECT route,id FROM leads'))
  # Postback format is owner-scoped and must not switch outbound integration.
  assert_ok('недоступна' in a.post(op='postback_provider',id='partner_b',postback_provider='skylead')[1],'foreign postback preference blocked')

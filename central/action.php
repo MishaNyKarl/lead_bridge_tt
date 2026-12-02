@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.19.3';
+const BRIDGE_VERSION = '1.19.4';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -690,6 +690,9 @@ function panel(): void {
     .help-modes{display:flex;gap:12px;border:0;padding:0;margin:0 0 16px}.help-modes label{display:flex;align-items:center;gap:7px;padding:8px 14px;border:1px solid #cdd7e3;border-radius:20px;margin:0;cursor:pointer}.help-modes label:has(input:checked){background:#e8efff;border-color:#7598f2}.help-modes input{width:auto;margin:0}
     [hidden]{display:none!important}#apps-script{min-height:260px}*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#15223a;font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}a{color:#285ddd;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:228px;background:#13243c;color:#fff;padding:30px 22px}.brand{font-size:23px;font-weight:750;letter-spacing:-.7px}.brand span{color:#70d8c5}.sub{color:#9eb0c8;font-size:12px;margin:3px 0 34px}nav a{display:block;padding:11px 14px;border-radius:9px;color:#bdc9d9;margin:5px 0}nav a.active{background:#254363;color:#fff}main{margin-left:228px;padding:36px 44px;max-width:1500px}h1{font-size:30px;letter-spacing:-.8px;margin:0 0 5px}h2{font-size:19px;margin:0 0 18px}.muted{color:#718096}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat strong{display:block;font-size:32px;margin:8px 0}.stat{margin-bottom:24px}label{display:block;font-size:13px;font-weight:600;margin-bottom:16px}input,select,textarea{display:block;width:100%;font:inherit;color:#15223a;border:1px solid #cdd7e3;border-radius:8px;padding:11px 12px;margin-top:7px;background:white}input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}button,.button{display:inline-block;border:0;border-radius:8px;background:#265edb;color:white;padding:11px 17px;font:600 14px system-ui;cursor:pointer}.secondary{background:#edf2fa;color:#28518b}.danger{background:#f9e4e4;color:#ab3838}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:14px 10px;border-bottom:1px solid #edf0f5;vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#6d7e95}.badge{display:inline-block;border-radius:20px;background:#edf2f9;color:#5d6c83;padding:4px 10px;font-size:12px}.good{background:#e1f5ed;color:#147454}.warn{background:#fff1d6;color:#946418}.error{background:#ffe9e8;color:#a73333;padding:14px;border-radius:8px;margin-bottom:20px}.success{background:#e1f5ed;padding:14px;border-radius:8px;margin-bottom:20px}code,pre{font:12px/1.6 ui-monospace,Consolas,monospace}pre{white-space:pre-wrap;word-break:break-word;background:#f3f6fa;padding:16px;border-radius:8px}.scroll{overflow:auto}.login{max-width:440px;margin:12vh auto;padding:0}.login h1{margin-bottom:22px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.actions form{margin:0}details{margin:12px 0}summary{cursor:pointer;color:#285ddd}.foot{font-size:12px;color:#8795a9;margin-top:30px}@media(max-width:900px){aside{position:static;width:auto;padding:18px}nav{display:flex;flex-wrap:wrap}.sub{margin:0}nav a{padding:6px 9px}main{margin:0;padding:20px}.stats,.grid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.stats,.grid{grid-template-columns:1fr}.top{display:block}.card{padding:17px}}
 
+    .badge.source-tiktok{background:#eee7fa;color:#543383;white-space:nowrap}
+    .badge.source-sheets{background:#e2f4eb;color:#175a43;white-space:nowrap}
+
     [data-copy],[data-download]{position:relative;isolation:isolate;transition:transform .15s ease,background-color .2s ease;white-space:nowrap}
     [data-copy]:active,[data-download]:active{transform:scale(.97)}
     [data-copy]:focus-visible,[data-download]:focus-visible{outline:3px solid #93b4fa;outline-offset:4px}
@@ -772,7 +775,39 @@ function panel(): void {
                 foreach($users as $uid=>$label)echo '<option value="'.h($uid).'" '.($owner===$uid?'selected':'').'>'.h($label).'</option>';
                 echo '</select></label>';[$sortKey,$sortDir]=tableSort(['created','external_id','route','state','click_id']);echo '<input type="hidden" name="sort" value="'.h($sortKey).'"><input type="hidden" name="dir" value="'.h($sortDir).'"><noscript><button>Показать</button></noscript></form>';
             }
-            echo '<div class="actions" style="margin-bottom:20px"><a class="button secondary" href="?page=leads'.h($ownerQuery.$sortQuery).'">Все</a><a class="button secondary" href="?page=leads&state=review'.h($ownerQuery.$sortQuery).'">Нужна проверка</a><a class="button secondary" href="?page=leads&state=sent'.h($ownerQuery.$sortQuery).'">Принятые</a></div><div class="card scroll"><table><tr>'.sortHeading('created','Время / дата · '.userTimezone(),['created','external_id','route','state','click_id']).sortHeading('external_id','Lead ID',['created','external_id','route','state','click_id']).sortHeading('route','Связка',['created','external_id','route','state','click_id']).sortHeading('state','Статус',['created','external_id','route','state','click_id']).sortHeading('click_id','Click ID',['created','external_id','route','state','click_id']).'</tr>';$where=$filter==='review'?"WHERE state IN ('binom_review','partner_review')":($filter==='sent'?"WHERE state='sent'":'');[$scope,$params]=leadScope();if($owner!==''){$scope.=" AND route IN (SELECT id FROM entities WHERE kind='route' AND owner=?)";$params[]=$owner;}$where.=($where?' AND ':'WHERE ').$scope;$routes=uiEntities('route',true);$rows=sql('SELECT * FROM leads '.$where.' ORDER BY '.leadOrder($routes).' LIMIT 50 OFFSET '.$offset,$params)->fetchAll();foreach($rows as $l)echo '<tr><td>'.h(displayDate($l['created'])).'</td><td><a href="?page=leads&id='.h($l['id']).'">'.h($l['external_id']).'</a></td><td>'.h($routes[$l['route']]['name']??$l['route']).'</td><td><span class="badge '.($l['state']==='sent'?'good':(str_contains($l['state'],'review')?'warn':'')).'">'.h($l['state']).'</span></td><td>'.h($l['click_id']).'</td></tr>';if(!$rows)echo '<tr><td colspan="5" class="muted">Лидов пока нет</td></tr>';echo '</table></div><div class="actions">';if($offset)echo '<a href="?page=leads&state='.h($filter).h($ownerQuery.$sortQuery).'&offset='.max(0,$offset-50).'">← Назад</a>';if(count($rows)===50)echo '<a href="?page=leads&state='.h($filter).h($ownerQuery.$sortQuery).'&offset='.($offset+50).'">Далее →</a>';echo '</div>';}
+            echo '<div class="actions" style="margin-bottom:20px"><a class="button secondary" href="?page=leads'.h($ownerQuery.$sortQuery).'">Все</a><a class="button secondary" href="?page=leads&state=review'.h($ownerQuery.$sortQuery).'">Нужна проверка</a><a class="button secondary" href="?page=leads&state=sent'.h($ownerQuery.$sortQuery).'">Принятые</a></div><div class="card scroll"><table><tr>';
+            $columns=['created','external_id','route','state','click_id'];
+            echo sortHeading('created','Время / дата · '.userTimezone(),$columns)
+                .sortHeading('external_id','Lead ID',$columns)
+                .'<th scope="col">Источник</th>'
+                .sortHeading('route','Связка',$columns)
+                .sortHeading('state','Статус',$columns)
+                .sortHeading('click_id','Click ID',$columns).'</tr>';
+            $where=$filter==='review'?"WHERE state IN ('binom_review','partner_review')":($filter==='sent'?"WHERE state='sent'":'');
+            [$scope,$params]=leadScope();
+            if($owner!==''){$scope.=" AND route IN (SELECT id FROM entities WHERE kind='route' AND owner=?)";$params[]=$owner;}
+            $where.=($where?' AND ':'WHERE ').$scope;
+            $routes=uiEntities('route',true);
+            tiktokIntakeSchema();
+            // The TikTok worker records `queued` atomically with the lead insert. A duplicate
+            // notification must not change the source of a lead already received via Sheets.
+            // Start with sources so SQLite looks up the inbox by its (source, lead) key.
+            $rows=sql("SELECT leads.*, EXISTS (
+                SELECT 1 FROM tiktok_sources s CROSS JOIN tiktok_inbox i
+                WHERE s.route=leads.route AND i.source=s.id AND i.lead=leads.external_id AND i.state='queued'
+            ) AS from_tiktok_api FROM leads ".$where.' ORDER BY '.leadOrder($routes).' LIMIT 50 OFFSET '.$offset,$params)->fetchAll();
+            foreach($rows as $l){
+                $source=$l['from_tiktok_api']
+                    ?'<span class="badge source-tiktok">TikTok API</span>'
+                    :'<span class="badge source-sheets">Google Sheets</span>';
+                echo '<tr><td>'.h(displayDate($l['created'])).'</td><td><a href="?page=leads&id='.h($l['id']).'">'.h($l['external_id']).'</a></td><td>'.$source.'</td><td>'.h($routes[$l['route']]['name']??$l['route']).'</td><td><span class="badge '.($l['state']==='sent'?'good':(str_contains($l['state'],'review')?'warn':'')).'">'.h($l['state']).'</span></td><td>'.h($l['click_id']).'</td></tr>';
+            }
+            if(!$rows)echo '<tr><td colspan="6" class="muted">Лидов пока нет</td></tr>';
+            echo '</table></div><div class="actions">';
+            if($offset)echo '<a href="?page=leads&state='.h($filter).h($ownerQuery.$sortQuery).'&offset='.max(0,$offset-50).'">← Назад</a>';
+            if(count($rows)===50)echo '<a href="?page=leads&state='.h($filter).h($ownerQuery.$sortQuery).'&offset='.($offset+50).'">Далее →</a>';
+            echo '</div>';
+        }
     }elseif($page==='setup'){googleSetupPage();echo '<div class="card"><h2>Как читать статусы</h2><p>QUEUED — заявка сохранена на сервере; SENT — ПП подтвердила приём; REVIEW — нужна проверка. После исправления исходной строки задайте RETRY. Уже принятые заявки повторно не отправляются. CRM-статус приходит отдельно от ПП.</p><p>Обязательные колонки: Lead ID (или TikTok Lead ID) и Phone. Form ID необязателен. ID должны сохраняться точным текстом. Мост не меняет исходные значения и форматы. Полная инструкция — по кнопке «?».</p></div>';}
     elseif($page==='tiktok'){tiktokPage();}
     elseif($page==='users'){accountsPage();}

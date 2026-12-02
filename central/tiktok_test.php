@@ -149,3 +149,27 @@ check(tiktokReadFormFields($grants,$b,$formId,function($url)use($library,$formId
 $logged=sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 1',['a'])->fetchColumn();
 check(str_contains($logged,$library)&&!str_contains($logged,'SECRET_FIXTURE_FIELD')&&!str_contains($logged,'token-two'),'journal records source without fields or credentials');
 check(tiktokScopes([12010100,'9223372036854775808'])===['12010100','9223372036854775808'],'OAuth scope IDs preserve precision');
+
+saveEntity('sim-tracker','tracker',['name'=>'Fixture Tracker','version'=>'v2','click_url'=>'https://tracker.example.test/click','api_key'=>'fixture-key']);
+saveEntity('sim-partner','partner',['name'=>'Fixture Partner','type'=>'lemonad','token'=>'fixture-token']);
+foreach(['route-first','route-second'] as $routeId){
+    saveEntity($routeId,'route',['name'=>$routeId,'buyer'=>'buyer-a','tracker'=>'sim-tracker','partner'=>'sim-partner',
+        'campaign_key'=>'campaign','offer_id'=>'123','active'=>true]);
+    sql('UPDATE entities SET owner=? WHERE id=?',['a',$routeId]);
+}
+$first=['advertiser'=>$b,'form'=>$formId,'library'=>$library,'route'=>'route-first'];
+$second=['advertiser'=>$c,'form'=>$formId,'library'=>$library,'route'=>'route-second'];
+tiktokSaveBinding('a','1234',$grants,$first);
+tiktokSaveBinding('a','1234',$grants,$second);
+check(tiktokBindings('b','1234')===[]&&tiktokBindings('a','5678')===[],'test bindings are isolated by owner and application');
+rejects(fn()=>tiktokSaveBinding('b','1234',$grants,$first),'foreign route cannot be bound');
+rejects(fn()=>tiktokSaveBinding('a','1234',$grants,array_replace($first,['advertiser'=>'333333'])),'foreign cabinet cannot be bound');
+$leadCount=sql('SELECT count(*) FROM leads')->fetchColumn();
+$report=tiktokRoutingReport('a','1234',$grants,tiktokBindings('a','1234'));
+check(array_column($report['cases'],'result')===['ready','duplicate','blocked','ready','duplicate','blocked'],'both cabinets validate, identical repeat deduplicates, missing cabinet blocks');
+check($report['cases'][0]['route']==='route-first'&&$report['cases'][3]['route']==='route-second','shared form resolves by exact cabinet');
+check(is_string($report['cases'][0]['input']['lead_id'])&&$report['cases'][0]['input']['form_id']===$formId,'synthetic IDs export as strings');
+check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'simulation does not enqueue leads');
+sql('UPDATE entities SET owner=? WHERE id=?',['b','route-second']);
+$report=tiktokRoutingReport('a','1234',$grants,tiktokBindings('a','1234'));
+check($report['cases'][3]['result']==='blocked'&&$report['cases'][3]['route']===null,'transferred route blocks a saved test binding');

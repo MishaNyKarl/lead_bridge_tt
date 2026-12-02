@@ -275,6 +275,7 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
     return $data['app_id']===$appId?$data['names']:[];
 }
 function tiktokMutation(string $op,array $user): bool {
+    if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
     if($op==='tiktok_config'){
         requireAdmin();
         $id=required($_POST,'tiktok_app_id',40);
@@ -356,6 +357,7 @@ function tiktokPage(): void {
     $formId=$_GET['form_id']??'';
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
+    tiktokRoutingCard($user['id'],$config['app_id'],$labels,$id);
     if(($_GET['check_form']??null)==='1'){
         tiktokFormCheckCard($config['app_id'],$grants,$requested,$formId,$library);
         tiktokDisconnectForm();

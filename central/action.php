@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.17.7';
+const BRIDGE_VERSION = '1.18.0';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -73,6 +73,7 @@ require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__
 require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
 require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
+require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
 function clean(mixed $v,int $max=250): string { if (!is_string($v)||strlen($v)>$max||preg_match('/[\x00-\x1F\x7F]/',$v)) throw new InvalidArgumentException('Некорректное текстовое поле'); return trim($v); }
 function required(array $a,string $k,int $max=250): string { $v=clean($a[$k]??'',$max); if($v==='') throw new InvalidArgumentException('Заполните поле: '.$k); return $v; }
 function publicUrl(string $url): string {
@@ -114,16 +115,19 @@ function enqueueUnlocked(string $routeId,array $route,array $input): array {
     // a new login-derived route bypassing their dedupe history. Serialized with insert.
     $owner=ownerOf($routeId);
     if($owner&&sql('SELECT 1 FROM leads l JOIN entities e ON e.id=l.route WHERE e.owner=? AND l.external_id=? LIMIT 1',[$owner,$p['lead_id']])->fetchColumn())throw new InvalidArgumentException('Этот Lead ID уже принят в другой связке вашего аккаунта');
+    $snapshot=leadPreparation($routeId,$route,$p);
+    sql('INSERT OR IGNORE INTO leads(id,route,external_id,fingerprint,state,payload,snapshot,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',[$id,$routeId,$p['lead_id'],$fp,'queued',seal($p),seal($snapshot),gmdate('c'),gmdate('c')]);
+    $saved=sql('SELECT * FROM leads WHERE id=?',[$id])->fetch();
+    if($saved['route']!==$routeId||$saved['fingerprint']!==$fp)throw new InvalidArgumentException('Конфликт Lead ID');
+    return result($saved);
+}
+function leadPreparation(string $routeId,array $route,array $p): array {
     if(routeDeleted($routeId))throw new InvalidArgumentException('Связка удалена');
     if(empty($route['active']))throw new InvalidArgumentException('Связка приостановлена');
     $tracker=entity($route['tracker'],'tracker'); $partner=entity($route['partner'],'partner');
     $ip=partnerIpSnapshot($partner,$route,$p);$partnerPayload=$p;if($ip['ip']!=='')$partnerPayload['ip']=$ip['ip'];
     partnerRequest($partner,$route,$partnerPayload,setting('base_url'),'preflight');
-    $snapshot=['route'=>$route,'tracker'=>$tracker,'partner'=>$partner,'base_url'=>setting('base_url'),'partner_ip'=>$ip];
-    sql('INSERT OR IGNORE INTO leads(id,route,external_id,fingerprint,state,payload,snapshot,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',[$id,$routeId,$p['lead_id'],$fp,'queued',seal($p),seal($snapshot),gmdate('c'),gmdate('c')]);
-    $saved=sql('SELECT * FROM leads WHERE id=?',[$id])->fetch();
-    if($saved['route']!==$routeId||$saved['fingerprint']!==$fp)throw new InvalidArgumentException('Конфликт Lead ID');
-    return result($saved);
+    return ['route'=>$route,'tracker'=>$tracker,'partner'=>$partner,'base_url'=>setting('base_url'),'partner_ip'=>$ip];
 }
 function stage(string $id,string $state,array $fields=[]): void {
     $fields=array_merge($fields,['state'=>$state,'updated'=>gmdate('c')]); $set=[];$args=[];
@@ -558,7 +562,7 @@ HTML;
     </details>
     <details><summary>Прямое подключение TikTok</summary>
       <p>Администратор сохраняет App ID и App Secret в «Настройки → Приложение TikTok». Адрес возврата указан там же. После одобрения приложения откройте «TikTok → Подключить TikTok» и подтвердите доступ к нужным рекламным кабинетам. Мост добавит все кабинеты, которые вернул TikTok. Для другого набора кабинетов нажмите «Добавить кабинеты или обновить доступ».</p>
-      <p>Нажмите «Обновить названия кабинетов», чтобы видеть в списке название рядом с ID. Выберите кабинет и нажмите «Загрузить формы». Для общей формы Business Center нажмите «Найти библиотеки Business Center» и выберите библиотеку. Если ID библиотеки известен, его можно ввести вручную. Мост прочитает библиотеку через сохранённый доступ выбранного кабинета. Карточка «Последняя авторизация TikTok» хранит время, этап и доступные коды ошибки после обновления страницы. Чтобы проверить форму, которой нет в списке, введите её Form ID и нажмите «Проверить Form ID». Для общей формы также укажите библиотеку. Результаты запросов и выданные OAuth-разрешения доступны в «Журнале запросов TikTok». Подписки на лиды и отправка статусов ещё не подключены.</p>
+      <p>Нажмите «Обновить названия кабинетов», чтобы видеть в списке название рядом с ID. Выберите кабинет и нажмите «Загрузить формы». Для общей формы Business Center нажмите «Найти библиотеки Business Center» и выберите библиотеку. Если ID библиотеки известен, его можно ввести вручную. Мост прочитает библиотеку через сохранённый доступ выбранного кабинета. Карточка «Последняя авторизация TikTok» хранит время, этап и доступные коды ошибки после обновления страницы. Чтобы проверить форму, которой нет в списке, введите её Form ID и нажмите «Проверить Form ID». Для общей формы также укажите библиотеку. Результаты запросов и выданные OAuth-разрешения доступны в «Журнале запросов TikTok». В «Проверке маршрутизации» сохраните отдельную привязку общей формы для каждого кабинета, запустите синтетическую проверку и скачайте JSON. Подписки и отправка статусов ещё не подключены.</p>
     </details>
   </div>
 </dialog>
@@ -633,6 +637,14 @@ function panel(): void {
         if($page==='setup'&&!empty($_GET['route'])){uiEntity(clean($_GET['route'],80),'route');if(ownerOf($_GET['route'])!==requireUser()['id'])throw new InvalidArgumentException('Подключение выполняет владелец связки');}
     }catch(InvalidArgumentException $e){http_response_code(404);echo 'Запись не найдена или недоступна';return;}}
 
+    if($auth&&$page==='tiktok'&&($_GET['download']??'')==='simulation'){
+        $report=tiktokLastSimulation(requireUser()['id']);
+        if(!$report){http_response_code(404);return;}
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="leadbridge-tiktok-simulation.json"');
+        echo json_encode($report,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_PRETTY_PRINT);
+        return;
+    }
     if($auth&&$page==='setup'&&($_GET['download']??'')==='script'){header('Content-Type: text/plain; charset=utf-8');header('Content-Disposition: attachment; filename="LeadBridge.gs"');echo base64_decode('__SCRIPT_BASE64__');return;}
     ?><!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lead Bridge · <?=h($titles[$page])?></title><?=uiFavicon()?><style>
     [hidden]{display:none!important}#apps-script{min-height:260px}*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#15223a;font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}a{color:#285ddd;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:228px;background:#13243c;color:#fff;padding:30px 22px}.brand{font-size:23px;font-weight:750;letter-spacing:-.7px}.brand span{color:#70d8c5}.sub{color:#9eb0c8;font-size:12px;margin:3px 0 34px}nav a{display:block;padding:11px 14px;border-radius:9px;color:#bdc9d9;margin:5px 0}nav a.active{background:#254363;color:#fff}main{margin-left:228px;padding:36px 44px;max-width:1500px}h1{font-size:30px;letter-spacing:-.8px;margin:0 0 5px}h2{font-size:19px;margin:0 0 18px}.muted{color:#718096}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat strong{display:block;font-size:32px;margin:8px 0}.stat{margin-bottom:24px}label{display:block;font-size:13px;font-weight:600;margin-bottom:16px}input,select,textarea{display:block;width:100%;font:inherit;color:#15223a;border:1px solid #cdd7e3;border-radius:8px;padding:11px 12px;margin-top:7px;background:white}input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}button,.button{display:inline-block;border:0;border-radius:8px;background:#265edb;color:white;padding:11px 17px;font:600 14px system-ui;cursor:pointer}.secondary{background:#edf2fa;color:#28518b}.danger{background:#f9e4e4;color:#ab3838}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:14px 10px;border-bottom:1px solid #edf0f5;vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#6d7e95}.badge{display:inline-block;border-radius:20px;background:#edf2f9;color:#5d6c83;padding:4px 10px;font-size:12px}.good{background:#e1f5ed;color:#147454}.warn{background:#fff1d6;color:#946418}.error{background:#ffe9e8;color:#a73333;padding:14px;border-radius:8px;margin-bottom:20px}.success{background:#e1f5ed;padding:14px;border-radius:8px;margin-bottom:20px}code,pre{font:12px/1.6 ui-monospace,Consolas,monospace}pre{white-space:pre-wrap;word-break:break-word;background:#f3f6fa;padding:16px;border-radius:8px}.scroll{overflow:auto}.login{max-width:440px;margin:12vh auto;padding:0}.login h1{margin-bottom:22px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.actions form{margin:0}details{margin:12px 0}summary{cursor:pointer;color:#285ddd}.foot{font-size:12px;color:#8795a9;margin-top:30px}@media(max-width:900px){aside{position:static;width:auto;padding:18px}nav{display:flex;flex-wrap:wrap}.sub{margin:0}nav a{padding:6px 9px}main{margin:0;padding:20px}.stats,.grid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.stats,.grid{grid-template-columns:1fr}.top{display:block}.card{padding:17px}}

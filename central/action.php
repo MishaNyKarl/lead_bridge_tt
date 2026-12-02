@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.18.3';
+const BRIDGE_VERSION = '1.18.4';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -826,7 +826,11 @@ function main(): void {
     if(($_GET['google']??'')==='callback'&&$_SERVER['REQUEST_METHOD']==='GET')googleLanding();
     if(($_GET['tiktok']??'')==='callback'&&$_SERVER['REQUEST_METHOD']==='GET')tiktokLanding();
     if(isset($_GET['postback']))postback();
-    if(($_GET['tiktok']??null)==='delivery')tiktokDeliveryEndpoint();
+    if(($_GET['tiktok']??null)==='delivery'
+        ||($_SERVER['REQUEST_METHOD']==='POST'&&isset($_SERVER['HTTP_TIKTOK_SIGNATURE'])
+            &&!isset($_SERVER['HTTP_X_BRIDGE_SECRET'])&&parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH)==='/action.php')){
+        tiktokDeliveryEndpoint();
+    }
     if(isset($_GET['health']))jsonReply(['status'=>'online','version'=>BRIDGE_VERSION]);
     if($_SERVER['REQUEST_METHOD']==='POST'&&str_starts_with(strtolower($_SERVER['CONTENT_TYPE']??''),'application/json'))api();
     if(!in_array($_SERVER['REQUEST_METHOD'],['GET','POST'])){http_response_code(405);return;}panel();

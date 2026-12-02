@@ -197,6 +197,7 @@ $mockHttp=static function($url,$body,$headers)use(&$mockCalls,$formId,$b){
     if(str_contains($url,'/lead/field/get/'))return reply(['meta_data'=>['page_id'=>$formId,'page_name'=>'Lead Bridge Test']]);
     $request=json_decode($body,true,512,JSON_THROW_ON_ERROR);
     if(str_ends_with($url,'/subscription/subscribe/')){
+        check($request['callback_url']==='https://bridge.example.com/action.php','subscription uses HTTPS callback without query parameters');
         check($request['subscribe_entity']==='LEAD'&&$request['subscription_detail']['page_id']===$formId
             &&$request['subscription_detail']['advertiser_id']===$b,'subscription is limited to the exact test form');
         return reply(['subscription_id'=>'9223372036854775991']);
@@ -220,7 +221,7 @@ check(!tiktokDeliveryRejectedFirstAttempt('a',$sqlKey),'without explicit provide
 tiktokJournal(TIKTOK_API.'/v1.3/subscription/subscribe/',['app_id'=>'1234','subscription_detail'=>['advertiser_id'=>$b,'page_id'=>$formId]],[],['code'=>200],['code'=>40002],'TikTok отклонил параметры запроса.',hrtime(true));
 check(tiktokDeliveryRejectedFirstAttempt('a',$sqlKey),'legacy 40002 identifies the one eligible test attempt');
 rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$refusal),'adjusted subscription refusal is visible');
-check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='subscription_retry','adjusted attempt is persisted');
+check(sql('SELECT state FROM tiktok_delivery_tests')->fetchColumn()==='subscription_clean_url','adjusted attempt is persisted');
 rejects(fn()=>tiktokDeliveryRunTest('a',$config,$grants,$b,$formId,$mockHttp),'adjusted request cannot run a second time');
 $failureLog=sql('SELECT data FROM tiktok_requests WHERE owner=? ORDER BY id DESC LIMIT 1',['a'])->fetchColumn();
 check(str_contains($failureLog,'callback_url')&&!str_contains($failureLog,'hidden-info'),'specific failed field is logged without provider text');

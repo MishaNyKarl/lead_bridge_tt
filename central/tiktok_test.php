@@ -246,3 +246,16 @@ tiktokDeliveryRunTest('a',$config,$testGrant,$b,$formId,$mockHttp);
 check(count($mockCalls)===2&&str_ends_with($mockCalls[1],'/page/lead/mock/create/'),'resumes lead creation without subscribing again');
 check(sql('SELECT subscription FROM tiktok_delivery_tests')->fetchColumn()==='9223372036854775991','keeps original subscription');
 rejects(fn()=>tiktokDeliveryRunTest('a',$config,$testGrant,$b,$formId,$mockHttp),'confirmed resumed lead cannot be created again');
+
+$notificationServer=['REQUEST_METHOD'=>'POST','REQUEST_URI'=>'/action.php','CONTENT_TYPE'=>'application/json',
+    'HTTP_X_TT_LOGID'=>'20261201163727F28FFD71AF3692E6E522'];
+check(tiktokDeliveryNotificationRequest($notificationServer),'TikTok notification uses the diagnostic endpoint');
+check(!tiktokDeliveryNotificationRequest($notificationServer+['HTTP_X_BRIDGE_SECRET'=>'fixture-secret']),'Sheets API remains on its original handler');
+$notification=['data'=>['lead_id'=>'9223372036854775992','page_id'=>$formId,'phone'=>'fixture-private']];
+check(!tiktokDeliveryMatchNotification('1234',['lead_id'=>'99'],$notificationServer['HTTP_X_TT_LOGID']),'unknown lead cannot be recorded without signature');
+check(!tiktokDeliveryMatchNotification('1234',['lead_id'=>'9223372036854775992','advertiser_id'=>'1'],$notificationServer['HTTP_X_TT_LOGID']),'wrong cabinet cannot match a test lead');
+check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['HTTP_X_TT_LOGID']),'matches exact lead confirmed through the TikTok API');
+check(tiktokDeliveryMatchNotification('1234',$notification,$notificationServer['HTTP_X_TT_LOGID']),'acknowledges identical notification retry');
+$receipts=sql("SELECT owner,data FROM tiktok_delivery_probe WHERE json_extract(data,'$.result')=?",['Уведомление совпало с тестовым лидом, подтверждённым TikTok API'])->fetchAll();
+check(count($receipts)===1&&$receipts[0]['owner']==='a'&&!str_contains($receipts[0]['data'],'fixture-private'),'records one test receipt for its owner with no form answers');
+check(sql('SELECT count(*) FROM leads')->fetchColumn()===$leadCount,'unsigned diagnostics never enqueue leads');

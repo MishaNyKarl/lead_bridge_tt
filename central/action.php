@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.18.6';
+const BRIDGE_VERSION = '1.18.7';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -833,7 +833,8 @@ function main(): void {
     if(isset($_GET['postback']))postback();
     if(($_GET['tiktok']??null)==='delivery'
         ||($_SERVER['REQUEST_METHOD']==='POST'&&isset($_SERVER['HTTP_TIKTOK_SIGNATURE'])
-            &&!isset($_SERVER['HTTP_X_BRIDGE_SECRET'])&&parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH)==='/action.php')){
+            &&!isset($_SERVER['HTTP_X_BRIDGE_SECRET'])&&parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH)==='/action.php')
+        ||tiktokDeliveryNotificationRequest($_SERVER)){
         tiktokDeliveryEndpoint();
     }
     if(isset($_GET['health']))jsonReply(['status'=>'online','version'=>BRIDGE_VERSION]);

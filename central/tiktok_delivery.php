@@ -3,6 +3,13 @@ function tiktokDeliveryUrl(): string {return rtrim(setting('base_url'),'/').'/ac
 function tiktokDeliveryEnabled(array $config): bool {
     return isset($config['app_id'])&&setting('tiktok_delivery_probe')===$config['app_id'];
 }
+function tiktokDeliveryNotificationRequest(array $server): bool {
+    return ($server['REQUEST_METHOD']??'')==='POST'
+        &&!isset($server['HTTP_X_BRIDGE_SECRET'])
+        &&($server['REQUEST_URI']??'')==='/action.php'
+        &&str_starts_with(strtolower($server['CONTENT_TYPE']??''),'application/json')
+        &&preg_match('/^[a-f0-9]{16,64}$/Di',$server['HTTP_X_TT_LOGID']??'')===1;
+}
 function tiktokDeliverySigned(string $body,string $header,string $secret,int $now): bool {
     return tiktokDeliverySignatureStatus($body,$header,$secret,$now)==='verified';
 }
@@ -13,13 +20,19 @@ function tiktokDeliverySignatureStatus(string $body,string $header,string $secre
     return $secret!==''&&hash_equals(hash_hmac('sha256',$parts[1].'.'.$body,$secret),strtolower($parts[2]))
         ?'verified':'signature_mismatch';
 }
-function tiktokDeliveryProbeLog(array $server,string $handler,string $result): void {
+function tiktokDeliveryProbeLog(array $server,string $handler,string $result,array $packet=[]): void {
     $knownHeaders=['HTTP_TIKTOK_SIGNATURE','HTTP_X_TIKTOK_SIGNATURE','HTTP_X_TT_SIGNATURE','HTTP_X_SIGNATURE',
         'HTTP_SIGNATURE','HTTP_X_TT_LOGID','HTTP_WEBHOOK_SCHEMA_VERSION'];
     $headers=array_values(array_filter($knownHeaders,static fn($name)=>isset($server[$name])));
-    error_log('Lead Bridge TikTok ingress '.json_encode([
+    $diagnostic=[
         'handler'=>$handler,'result'=>$result,'headers_present'=>$headers
-    ],JSON_THROW_ON_ERROR));
+    ];
+    $knownFields=['event','event_type','data','content','payload','message','lead','leads','lead_id',
+        'advertiser_id','page_id','form_id','meta_data','subscription_id','subscribe_entity','client_key'];
+    foreach($knownFields as $field){
+        if(array_key_exists($field,$packet))$diagnostic['field_types'][$field]=gettype($packet[$field]);
+    }
+    error_log('Lead Bridge TikTok ingress '.json_encode($diagnostic,JSON_THROW_ON_ERROR));
 }
 function tiktokDeliveryContext(array $payload): array {
     $context=[];
@@ -40,14 +53,42 @@ function tiktokDeliverySchema(): void {
         receipt TEXT PRIMARY KEY, app TEXT NOT NULL, owner TEXT NOT NULL, received TEXT NOT NULL, data TEXT NOT NULL
     )');
 }
-function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
+function tiktokDeliveryPacket(string $body): array {
     $packet=json_decode($body,true,32,JSON_THROW_ON_ERROR|JSON_BIGINT_AS_STRING);
     if(!is_array($packet)||array_is_list($packet))throw new InvalidArgumentException('Invalid event');
-    if(isset($packet['client_key'])&&$packet['client_key']!==$app)throw new InvalidArgumentException('Wrong app');
+    return $packet;
+}
+function tiktokDeliveryPacketContext(array $packet): array {
     $content=$packet['content']??null;
-    if(is_string($content))$content=json_decode($content,true,32,JSON_BIGINT_AS_STRING);
     $data=$packet['data']??null;
-    $context=tiktokDeliveryContext([$packet,$content,$data,$content['meta_data']??null,$data['meta_data']??null]);
+    if(is_string($content))$content=json_decode($content,true,32,JSON_BIGINT_AS_STRING);
+    if(is_string($data))$data=json_decode($data,true,32,JSON_BIGINT_AS_STRING);
+    if(is_array($data)&&array_is_list($data)&&count($data)===1)$data=$data[0];
+    return tiktokDeliveryContext([$packet,$content,$data,$packet['meta_data']??null,$content['meta_data']??null,$data['meta_data']??null]);
+}
+function tiktokDeliveryMatchNotification(string $app,array $packet,string $logId): bool {
+    if(isset($packet['client_key'])&&$packet['client_key']!==$app)return false;
+    $context=tiktokDeliveryPacketContext($packet);
+    if(!isset($context['lead_id']))return false;
+    tiktokDeliveryTestSchema();
+    $matches=sql("SELECT owner,advertiser,form FROM tiktok_delivery_tests
+        WHERE app=? AND lead=? AND state='lead_created' AND subscription<>'' LIMIT 2",[$app,$context['lead_id']])->fetchAll();
+    if(count($matches)!==1)return false;
+    $test=$matches[0];
+    if(($context['advertiser_id']??$test['advertiser'])!==$test['advertiser']
+        ||($context['page_id']??$context['form_id']??$test['form'])!==$test['form'])return false;
+    $receipt=['lead_id'=>$context['lead_id'],'advertiser_id'=>$test['advertiser'],'page_id'=>$test['form'],
+        'request_id'=>$logId,'result'=>'Уведомление совпало с тестовым лидом, подтверждённым TikTok API'];
+    tiktokDeliverySchema();
+    sql('INSERT OR IGNORE INTO tiktok_delivery_probe VALUES(?,?,?,?,?)',[
+        hash('sha256',$app.'|notification|'.$context['lead_id']),$app,$test['owner'],gmdate('c'),json_encode($receipt,JSON_THROW_ON_ERROR)
+    ]);
+    return true;
+}
+function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
+    $packet=tiktokDeliveryPacket($body);
+    if(isset($packet['client_key'])&&$packet['client_key']!==$app)throw new InvalidArgumentException('Wrong app');
+    $context=tiktokDeliveryPacketContext($packet);
     $form=$context['page_id']??$context['form_id']??'';
     $advertiser=$context['advertiser_id']??'';
     $library=$context['library_id']??'';
@@ -84,6 +125,19 @@ function tiktokDeliveryEndpoint(): never {
         jsonReply(['status'=>'invalid_size'],413);
     }
     $signature=tiktokDeliverySignatureStatus($body,$_SERVER['HTTP_TIKTOK_SIGNATURE']??'',$config['secret'],time());
+    if($signature==='missing_signature'&&!isset($_SERVER['HTTP_TIKTOK_SIGNATURE'])&&tiktokDeliveryNotificationRequest($_SERVER)){
+        try{$packet=tiktokDeliveryPacket($body);}
+        catch(InvalidArgumentException|JsonException $e){
+            tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_notification');
+            jsonReply(['status'=>'invalid_event'],400);
+        }
+        if(!tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'])){
+            tiktokDeliveryProbeLog($_SERVER,'tiktok','unmatched_notification',$packet);
+            jsonReply(['status'=>'test_lead_not_matched'],503);
+        }
+        tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched');
+        jsonReply(['status'=>'ok']);
+    }
     if($signature!=='verified'){
         tiktokDeliveryProbeLog($_SERVER,'tiktok',$signature);
         jsonReply(['status'=>'invalid_signature'],401);
@@ -100,7 +154,7 @@ function tiktokDeliveryCard(string $owner,array $config): void {
     $admin=isAdmin();
     $app=$config['app_id'];
     echo '<div class="card" id="tiktok-delivery"><h2>Проверка доставки TikTok</h2>';
-    echo '<p>Принимаются только подписанные события. Результат виден здесь, отправка из этого режима выключена.</p>';
+    echo '<p>Здесь видны подписанные события и уведомления, совпавшие с тестовым лидом из TikTok API. Тестовые события не отправляются в рабочие связки.</p>';
     if($admin){
         echo '<p>Callback URL: <code>'.h(tiktokDeliveryUrl()).'</code></p>';
         echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_delivery_probe">';

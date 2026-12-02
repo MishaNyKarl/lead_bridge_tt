@@ -112,3 +112,11 @@ $libraryFetch=static function($url,$body,$headers)use($library){
 check(tiktokForms($grants,$b,1,$libraryFetch,library:$library)['list'][0]['title']==='Shared form','reads published shared form');
 rejects(fn()=>tiktokForms(tiktokGrants('b',$config),$b,1,$libraryFetch,library:$library),'library request requires an owned grant');
 rejects(fn()=>tiktokForms($grants,$b,1,$libraryFetch,library:'bad-id'),'invalid library ID rejected before request');
+
+$librariesFetch=static function($url,$body,$headers)use($library){
+    check($url===TIKTOK_API.'/v1.3/page/library/get/?page=2&page_size=50','library discovery uses documented list and pagination');
+    check($body===null&&$headers===['Access-Token: token-two'],'library discovery uses current account grant');
+    return reply(['list'=>[['library_id'=>$library,'library_name'=>'Shared library']]]);
+};
+check(tiktokLibraries($grants,$b,2,$librariesFetch)===[['library_id'=>$library,'library_name'=>'Shared library']],'library discovery preserves long ID');
+rejects(fn()=>tiktokLibraries($grants,'333333',2,$librariesFetch),'library discovery rejects foreign cabinet before calling provider');

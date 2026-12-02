@@ -101,3 +101,14 @@ try{
     check($e->getMessage()==='TikTok отказал в доступе к операции.','forms report a permission refusal');
 }
 check($formDiagnostic===['http'=>403,'code'=>40001,'request_id'=>$reportId],'form refusal retains only safe request metadata');
+
+$library='9223372036854775988';
+$libraryFetch=static function($url,$body,$headers)use($library){
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    check(($query['library_id']??null)===$library&&!isset($query['advertiser_id']),'library ID passed intact without advertiser filter');
+    check($headers===['Access-Token: token-two'],'library read uses selected cabinet grant');
+    return reply(['list'=>[['page_id'=>'9223372036854775999','title'=>'Shared form']],'page_info'=>['total_page'=>1]]);
+};
+check(tiktokForms($grants,$b,1,$libraryFetch,library:$library)['list'][0]['title']==='Shared form','reads published shared form');
+rejects(fn()=>tiktokForms(tiktokGrants('b',$config),$b,1,$libraryFetch,library:$library),'library request requires an owned grant');
+rejects(fn()=>tiktokForms($grants,$b,1,$libraryFetch,library:'bad-id'),'invalid library ID rejected before request');

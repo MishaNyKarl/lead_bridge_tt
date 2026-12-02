@@ -142,11 +142,12 @@ function tiktokShowRequestDetails(array $record): void {
     if(isset($record['request_id']))$details[]='Request ID '.$record['request_id'];
     if($details)echo '<p style="overflow-wrap:anywhere">'.h(implode(' · ',$details)).'</p>';
 }
-function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?array &$diagnostic=null): array {
+function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?array &$diagnostic=null,string $library=''): array {
+    if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
     foreach($grants as $grant){
         if(in_array($id,$grant['ids'],true)){
             $data=tiktokCall(TIKTOK_API.'/v1.3/page/get/?'.http_build_query([
-                'advertiser_id'=>$id,'business_type'=>'LEAD_GEN','status'=>'PUBLISHED','page'=>$page,'page_size'=>50
+                ($library===''?'advertiser_id':'library_id')=>($library===''?$id:$library),'business_type'=>'LEAD_GEN','status'=>'PUBLISHED','page'=>$page,'page_size'=>50
             ]),null,['Access-Token: '.$grant['token']],$http,$diagnostic);
             if(!is_array($data['list']??null)||!array_is_list($data['list'])||!is_int($data['page_info']['total_page']??null)){
                 throw new InvalidArgumentException('TikTok вернул неполный список форм.');
@@ -214,6 +215,9 @@ function tiktokPage(): void {
     $id=tiktokId($requested)?$requested:$accounts[0];
     echo '<p>Доступных кабинетов: '.count($accounts).'</p><form method="get"><input type="hidden" name="page" value="tiktok">';
     options('advertiser','Рекламный кабинет',array_combine($accounts,$accounts),$id);
+    $library=$_GET['library']??'';
+    echo '<label>ID библиотеки форм Business Center (необязательно)<input name="library" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($library)?$library:'').'"></label>';
+    echo '<p class="muted">Для общей формы укажите ID библиотеки. Мост проверит её через доступ, сохранённый для выбранного кабинета.</p>';
     echo '<button>Загрузить формы</button></form></div>';
     echo '<div class="card"><h2>Опубликованные формы</h2>';
     if(!isset($_GET['advertiser'])){
@@ -224,23 +228,27 @@ function tiktokPage(): void {
             if(!tiktokId($requested))throw new InvalidArgumentException('Некорректный ID кабинета.');
             $page=filter_var($_GET['form_page']??'1',FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
             if($page===false)throw new InvalidArgumentException('Некорректный номер страницы.');
-            $forms=tiktokForms($grants,$id,$page,diagnostic:$diagnostic);
-            if(!$forms['list'])echo '<p>Форм на этой странице нет.</p>';
+            if($library!==''&&!tiktokId($library))throw new InvalidArgumentException('Укажите числовой ID библиотеки форм.');
+            $forms=tiktokForms($grants,$id,$page,diagnostic:$diagnostic,library:$library);
+            if($library!=='')echo '<p style="overflow-wrap:anywhere">Библиотека '.h($library).' · Доступ через кабинет '.h($id).'</p>';
+            if(!$forms['list'])echo '<p>Опубликованных форм на этой странице нет.</p>';
             else{
                 echo '<ul>';
                 foreach($forms['list'] as $form)echo '<li>'.h($form['title']).' <code>'.h($form['page_id']).'</code></li>';
                 echo '</ul>';
             }
-            $url='?page=tiktok&amp;advertiser='.rawurlencode($id).'&amp;form_page=';
+            $url='?page=tiktok&amp;advertiser='.rawurlencode($id).($library===''?'':'&amp;library='.rawurlencode($library)).'&amp;form_page=';
             if($page>1)echo '<a href="'.$url.($page-1).'">Предыдущая страница</a> ';
             if($page<$forms['page_info']['total_page'])echo '<a href="'.$url.($page+1).'">Следующая страница</a>';
         }catch(InvalidArgumentException $e){
             echo '<p role="alert">'.h($e->getMessage()).'</p>';
-            if(($diagnostic['code']??null)===40001){
+            if(($diagnostic['code']??null)===40001&&tiktokId($library)){
+                echo '<p>Проверьте доступ пользователя к библиотеке форм в Business Center и разрешение приложения на <code>/page/get/</code>.</p>';
+            }elseif(($diagnostic['code']??null)===40001){
                 echo '<p>Проверьте, одобрен ли <code>/page/get/</code> в Creative management → Instant Page management у приложения TikTok. После одобрения новых прав обновите доступ к кабинету. Если отказ повторится, проверьте роль пользователя в кабинете и передайте Request ID в поддержку TikTok.</p>';
             }
             if($diagnostic){
-                echo '<p style="overflow-wrap:anywhere">Приложение '.h($config['app_id']).' · Кабинет '.h($id).' · <code>/v1.3/page/get/</code></p>';
+                echo '<p style="overflow-wrap:anywhere">Приложение '.h($config['app_id']).' · Кабинет '.h($id).(tiktokId($library)?' · Библиотека '.h($library):'').' · <code>/v1.3/page/get/</code></p>';
                 tiktokShowRequestDetails($diagnostic);
             }
         }

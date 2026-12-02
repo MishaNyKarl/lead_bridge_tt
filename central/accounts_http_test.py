@@ -262,7 +262,7 @@ try:
  conn.execute('INSERT INTO sheet_sources(id,owner,spreadsheet,sheet,route,data,active) VALUES(?,?,?,?,?,?,1)',('fixture-source',uid,'private_fixture','0','route_a','unused'))
  conn.commit()
  c.post(op='delete_route',id='route_a',confirm_delete='yes')
- assert_ok(c.req('?page=route&edit=route_a')[0]==404 and 'edit=route_a' not in c.req('?page=route')[1],'deleted route disappears from working pages')
+ assert_ok(c.req('?page=route&edit=route_a')[0]==404 and not re.search(r'[?&]edit=route_a["&]',c.req('?page=route')[1]),'deleted route disappears from working pages')
  assert_ok(conn.execute("SELECT active FROM sheet_sources WHERE id='fixture-source'").fetchone()[0]==0,'deleted route pauses its source')
  assert_ok(c.req('?page=leads&id='+ids['route_a'])[0]==200,'route owner retains historical lead visibility')
  api_headers={'Content-Type':'application/json','X-Bridge-Secret':route_data('route_a')['secret']}

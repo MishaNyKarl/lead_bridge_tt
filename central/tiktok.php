@@ -179,6 +179,39 @@ function tiktokForms(array $grants,string $id,int $page,?callable $http=null,?ar
     }
     return $data;
 }
+function tiktokAccountNames(array $grant,?callable $http=null): array {
+    $labels=[];
+    $headers=['Access-Token: '.$grant['token']];
+    foreach(array_chunk($grant['ids'],50) as $ids){
+        $query=http_build_query(['advertiser_ids'=>json_encode($ids,JSON_THROW_ON_ERROR),'fields'=>'["advertiser_id","name"]']);
+        try{
+            $data=tiktokCall(TIKTOK_API.'/v1.3/advertiser/info/?'.$query,null,$headers,$http);
+        }catch(InvalidArgumentException $e){continue;}
+        foreach($data['list']??[] as $account){
+            $id=$account['advertiser_id']??null;
+            $name=$account['name']??null;
+            if(in_array($id,$ids,true)&&is_string($name)&&trim($name)!=='')$labels[$id]=trim($name);
+        }
+    }
+    if(count($labels)<count($grant['ids'])){
+        // Only use a library label if TikTok explicitly associates it with this advertiser.
+        try{
+            $data=tiktokCall(TIKTOK_API.'/v1.3/page/library/get/?page=1&page_size=50',null,$headers,$http);
+        }catch(InvalidArgumentException $e){return $labels;}
+        foreach($data['list']??[] as $library){
+            $id=$library['advertiser_id']??null;
+            $name=$library['library_name']??null;
+            if(in_array($id,$grant['ids'],true)&&!isset($labels[$id])&&is_string($name)&&trim($name)!=='')$labels[$id]=trim($name);
+        }
+    }
+    return $labels;
+}
+function tiktokStoredAccountNames(string $owner,string $appId): array {
+    $stored=setting('tiktok_names_'.$owner);
+    if($stored==='')return [];
+    $data=unseal($stored);
+    return $data['app_id']===$appId?$data['names']:[];
+}
 function tiktokMutation(string $op,array $user): bool {
     if($op==='tiktok_config'){
         requireAdmin();
@@ -194,10 +227,28 @@ function tiktokMutation(string $op,array $user): bool {
         redirect('?page=settings#tiktok-settings');
     }
     if($op==='tiktok_connect')tiktokBegin($user);
+    if($op==='tiktok_refresh_names'){
+        $config=tiktokConfig();
+        $grants=tiktokGrants($user['id'],$config);
+        if(!$grants)throw new InvalidArgumentException('Сначала подключите рекламные кабинеты TikTok.');
+        $names=[];
+        foreach($grants as $grant)$names+=tiktokAccountNames($grant);
+        opsRecheck();
+        if(tiktokConfig()['app_id']!==$config['app_id'])throw new InvalidArgumentException('Приложение TikTok изменилось. Повторите обновление названий.');
+        if($names){
+            $names+=tiktokStoredAccountNames($user['id'],$config['app_id']);
+            setting('tiktok_names_'.$user['id'],seal(['app_id'=>$config['app_id'],'names'=>$names]));
+        }
+        $_SESSION['tiktok_flash']=$names
+            ?['notice'=>'Названия кабинетов обновлены.']
+            :['error'=>'TikTok не предоставил названия кабинетов. Проверьте доступ приложения к данным рекламного кабинета.'];
+        redirect('?page=tiktok');
+    }
     if($op==='tiktok_disconnect'){
         tiktokSchema();
         opsRecheck();
         sql('DELETE FROM tiktok_grants WHERE owner=?',[$user['id']]);
+        sql('DELETE FROM settings WHERE k=?',['tiktok_names_'.$user['id']]);
         audit('tiktok_disconnect');
         redirect('?page=tiktok');
     }
@@ -227,11 +278,15 @@ function tiktokPage(): void {
         return;
     }
     $accounts=array_merge(...array_column($grants,'ids'));
-    sort($accounts,SORT_STRING);
+    $names=tiktokStoredAccountNames($user['id'],$config['app_id']);
+    $labels=[];
+    foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
+    natcasesort($labels);
+    $accounts=array_map('strval',array_keys($labels));
     $requested=$_GET['advertiser']??null;
     $id=tiktokId($requested)?$requested:$accounts[0];
-    echo '<p>Доступных кабинетов: '.count($accounts).'</p><form method="get"><input type="hidden" name="page" value="tiktok">';
-    options('advertiser','Рекламный кабинет',array_combine($accounts,$accounts),$id);
+    echo '<p>Доступных кабинетов: '.count($accounts).'</p><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_refresh_names"><button class="secondary">Обновить названия кабинетов</button></form><form method="get"><input type="hidden" name="page" value="tiktok">';
+    options('advertiser','Рекламный кабинет',$labels,$id);
     $library=$_GET['library']??'';
     echo '<label>ID библиотеки форм Business Center (необязательно)<input name="library" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($library)?$library:'').'"></label>';
     echo '<p class="muted">Для общей формы укажите ID библиотеки. Мост проверит её через доступ, сохранённый для выбранного кабинета.</p>';

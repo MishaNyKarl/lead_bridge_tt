@@ -120,3 +120,14 @@ $librariesFetch=static function($url,$body,$headers)use($library){
 };
 check(tiktokLibraries($grants,$b,2,$librariesFetch)===[['library_id'=>$library,'library_name'=>'Shared library']],'library discovery preserves long ID');
 rejects(fn()=>tiktokLibraries($grants,'333333',2,$librariesFetch),'library discovery rejects foreign cabinet before calling provider');
+
+$namesFetch=static function($url,$body,$headers)use($b,$c){
+    check($body===null&&$headers===['Access-Token: token-two'],'account labels use the current grant');
+    if(str_contains($url,'/advertiser/info/')){
+        parse_str(parse_url($url,PHP_URL_QUERY),$query);
+        check(json_decode($query['advertiser_ids'],true)===[$b,$c],'names requested only for authorized string IDs');
+        return reply(['list'=>[['advertiser_id'=>$b,'name'=>'Cabinet 2'],['advertiser_id'=>'42','name'=>'Foreign']]]);
+    }
+    return reply(['list'=>[['advertiser_id'=>$c,'library_name'=>'Cabinet 3'],['library_name'=>'Unmapped']]]);
+};
+check(tiktokAccountNames($grants[1],$namesFetch)===[$b=>'Cabinet 2',$c=>'Cabinet 3'],'only authorized advertisers get labels from TikTok');

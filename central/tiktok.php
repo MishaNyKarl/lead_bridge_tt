@@ -11,7 +11,7 @@ function tiktokScopes(mixed $value): ?array {
     }
     return array_values(array_unique($scopes));
 }
-function tiktokJournal(string $url,?array $body,array $headers,array $response,mixed $data,string $outcome,int $started): void {
+function tiktokJournal(string $url,?array $body,array $headers,array $response,mixed $data,string $outcome,int $started,array $context=[]): void {
     $user=currentLocalUser();
     if(!$user)return;
     try{
@@ -21,6 +21,7 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
             $value=$body[$key]??$body['subscription_detail'][$key]??null;
             if(tiktokId($value))$query[$key]=$value;
         }
+        $query+=$context;
         $event=['at'=>gmdate('c'),'path'=>$path,'result'=>$outcome,'ms'=>(int)((hrtime(true)-$started)/1000000)];
         foreach(['advertiser_id','library_id','page_id','page'] as $key){
             if(tiktokId($query[$key]??null))$event[$key]=$query[$key];
@@ -68,12 +69,12 @@ function tiktokGrants(string $owner,array $config): array {
     $data=unseal($stored);
     return $data['app_id']===($config['app_id']??null)?$data['grants']:[];
 }
-function tiktokCall(string $url,?array $body,array $headers,?callable $http=null,?array &$diagnostic=null): array {
+function tiktokCall(string $url,?array $body,array $headers,?callable $http=null,?array &$diagnostic=null,array $context=[]): array {
     if($body!==null)$headers[]='Content-Type: application/json';
     $started=hrtime(true);
     try{$r=($http??'httpRequest')($url,$body===null?null:json_encode($body,JSON_THROW_ON_ERROR),$headers);}
     catch(Throwable $e){
-        tiktokJournal($url,$body,$headers,[],null,'Ошибка выполнения запроса',$started);
+        tiktokJournal($url,$body,$headers,[],null,'Ошибка выполнения запроса',$started,$context);
         throw $e;
     }
     $data=json_decode($r['body'],true,512,JSON_BIGINT_AS_STRING);
@@ -98,7 +99,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
             elseif(preg_match('/(?:permission|scope|unauthorized|not authorized)/i',$message))$detail.=' TikTok указал на разрешения.';
             elseif(preg_match('/(?:json|parse|deserialize|marshal)/i',$message))$detail.=' TikTok указал на формат запроса.';
         }
-        tiktokJournal($url,$body,$headers,$r,$data,$detail,$started);
+        tiktokJournal($url,$body,$headers,$r,$data,$detail,$started,$context);
         if($diagnostic===null&&is_int($providerCode)&&$providerCode!==0)$detail.=' Код TikTok '.$providerCode.'.';
         if($diagnostic!==null){
             $diagnostic['http']=$r['code'];
@@ -108,7 +109,7 @@ function tiktokCall(string $url,?array $body,array $headers,?callable $http=null
         }
         throw new InvalidArgumentException($detail);
     }
-    tiktokJournal($url,$body,$headers,$r,$data,'Ответ получен',$started);
+    tiktokJournal($url,$body,$headers,$r,$data,'Ответ получен',$started,$context);
     return $data['data'];
 }
 function tiktokHandoff(string $url,string $link): never {
@@ -215,7 +216,7 @@ function tiktokGrantToken(array $grants,string $id): string {
 function tiktokLibraries(array $grants,string $id,int $page,?callable $http=null,?array &$diagnostic=null): array {
     $token=tiktokGrantToken($grants,$id);
     $query=http_build_query(['page'=>$page,'page_size'=>50]);
-    $data=tiktokCall(TIKTOK_API.'/v1.3/page/library/get/?'.$query,null,['Access-Token: '.$token],$http,$diagnostic);
+    $data=tiktokCall(TIKTOK_API.'/v1.3/page/library/get/?'.$query,null,['Access-Token: '.$token],$http,$diagnostic,['advertiser_id'=>$id]);
     if(!is_array($data['list']??null)||!array_is_list($data['list'])){
         throw new InvalidArgumentException('TikTok вернул неполный список библиотек.');
     }

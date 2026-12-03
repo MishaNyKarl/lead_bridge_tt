@@ -477,3 +477,63 @@ foreach($sharedCases as $case){
     check(sql("SELECT route FROM leads WHERE external_id=? AND state='queued'",[$case['lead']])->fetchColumn()===$case['route'],
         'each shared-form lead reaches its own route');
 }
+
+$batchForm='9223372036854775991';
+$batchAdvertisers=['9223372036854775997','9223372036854775998'];
+$batchLibraries=array_combine($batchAdvertisers,['9223372036854775992','9223372036854775993']);
+$batchGrants=[['ids'=>$batchAdvertisers,'token'=>'token-two']];
+$previousGrantList=sql("SELECT data FROM tiktok_grants WHERE owner='a'")->fetchColumn();
+$stored=unseal($previousGrantList);
+$stored['grants']=array_merge($stored['grants'],$batchGrants);
+sql("UPDATE tiktok_grants SET data=? WHERE owner='a'",[seal($stored)]);
+$batchCalls=[];
+$batchHttp=static function($url,$body)use($batchForm,$batchLibraries,&$batchCalls){
+    $path=parse_url($url,PHP_URL_PATH);
+    parse_str(parse_url($url,PHP_URL_QUERY)??'',$query);
+    $batchCalls[]=$path;
+    if(str_ends_with($path,'/page/library/get/')){
+        $list=[];
+        foreach($batchLibraries as $advertiser=>$library)$list[]=[
+            'advertiser_id'=>$advertiser,'library_id'=>$library,'library_name'=>'Account'
+        ];
+        return reply(['list'=>$list]);
+    }
+    if(str_ends_with($path,'/lead/field/get/')){
+        check($query['page_id']===$batchForm&&in_array($query['library_id'],$batchLibraries,true),
+            'batch validates the common form against a discovered library');
+        return reply(['meta_data'=>['page_id'=>$batchForm,'page_name'=>'Bulk form'],'fields'=>['name','phone_number']]);
+    }
+    check(str_ends_with($path,'/subscription/subscribe/'),'batch makes no lead delivery requests');
+    $detail=json_decode($body,true,16,JSON_THROW_ON_ERROR)['subscription_detail'];
+    if($detail['library_id']===reset($batchLibraries))return reply(['subscription_id'=>'992']);
+    return ['code'=>200,'error'=>'','body'=>'{"code":0,"data":{}}'];
+};
+foreach($batchLibraries as $advertiser=>$library){
+    $prepared=tiktokIntakeBatchStep($config,'a',$batchGrants,$advertiser,$batchForm,'route-first','prepare',$batchHttp);
+    check($prepared['state']==='prepared','batch prepares a cabinet without enabling delivery');
+    check(sql('SELECT library FROM tiktok_sources WHERE advertiser=? AND form=?',[$advertiser,$batchForm])->fetchColumn()===$library,
+        'batch stores the library matched by TikTok advertiser ID');
+}
+check(count($batchCalls)===4,'preparation only discovers libraries and reads fields');
+$unexpected=static function(){throw new RuntimeException('Unexpected TikTok request');};
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'route-first','prepare',$unexpected)['state']==='prepared',
+    'repeat preparation reuses existing state without a provider request');
+try{
+    tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'shared-second','prepare',$unexpected);
+    throw new RuntimeException('Expected an existing source conflict');
+}catch(InvalidArgumentException $e){check(str_contains($e->getMessage(),'другой связке'),'batch refuses to move another route’s source');}
+try{
+    tiktokIntakeBatchStep($config,'a',$batchGrants,'998',$batchForm,'route-first','prepare',$unexpected);
+    throw new RuntimeException('Expected cabinet authorization failure');
+}catch(InvalidArgumentException $e){check(str_contains($e->getMessage(),'доступ'),'batch refuses an unauthorized cabinet');}
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'route-first','enable',$batchHttp)['state']==='active',
+    'batch enables only after confirmed subscription');
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'route-first','enable',$unexpected)['state']==='active',
+    'active subscription is not issued again');
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'route-first','enable',$batchHttp)['state']==='registering',
+    'unconfirmed subscription requires review');
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'route-first','enable',$unexpected)['state']==='registering',
+    'unconfirmed subscription is not issued again');
+$nextForm='9223372036854775999';
+check(tiktokIntakeBatchLibrary($config,'a',$batchGrants,$batchAdvertisers[0],$nextForm,$unexpected)
+    ===$batchLibraries[$batchAdvertisers[0]],'new shared form reuses the known cabinet library even without catalog access');

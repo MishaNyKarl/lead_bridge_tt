@@ -41,8 +41,12 @@ function tiktokIntakeSave(array $config,string $owner,array $grants,array $input
         throw new InvalidArgumentException('Для рабочей отправки выберите отдельную форму.');
     }
     $scope=$input['library']===''?['advertiser_id'=>$input['advertiser']]:['library_id'=>$input['library']];
-    $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.http_build_query(
-        ['lead_source'=>'INSTANT_FORM']+$scope+['page_id'=>$input['form']]),null,['Access-Token: '.$token],$http);
+    $diagnostic=[];
+    try{
+        $data=tiktokCall(TIKTOK_API.'/v1.3/lead/field/get/?'.http_build_query(
+            ['lead_source'=>'INSTANT_FORM']+$scope+['page_id'=>$input['form']]),null,['Access-Token: '.$token],$http,$diagnostic,
+            ['advertiser_id'=>$input['advertiser']]);
+    }catch(InvalidArgumentException $e){throw tiktokIntakeDiagnostic($e,$diagnostic);}
     if(($data['meta_data']['page_id']??null)!==$input['form']||!is_array($data['fields']??null)||!$data['fields']){
         throw new InvalidArgumentException('TikTok не подтвердил поля этой формы.');
     }
@@ -85,7 +89,7 @@ function tiktokIntakeEnable(array $config,string $owner,int $sourceId,?callable 
         $data=tiktokCall(TIKTOK_API.'/v1.3/subscription/subscribe/',[
             'app_id'=>$config['app_id'],'secret'=>$config['secret'],'subscribe_entity'=>'LEAD',
             'callback_url'=>tiktokDeliveryUrl(),'subscription_detail'=>$detail
-        ],[],$http,$diagnostic);
+        ],[],$http,$diagnostic,['advertiser_id'=>$source['advertiser']]);
         $subscription=$data['subscription_id']??null;
         if(!tiktokId($subscription))throw new InvalidArgumentException('TikTok не подтвердил ID подписки.');
     }catch(InvalidArgumentException $e){
@@ -297,7 +301,189 @@ function tiktokIntakeWorkerTick(): void {
     }catch(Throwable $e){error_log('Lead Bridge TikTok intake: '.get_class($e));}
     finally{fclose($lock);}
 }
+function tiktokIntakeDiagnostic(InvalidArgumentException $error,array $diagnostic): InvalidArgumentException {
+    $message=$error->getMessage();
+    if($diagnostic['http']??null)$message.=' HTTP '.$diagnostic['http'].'.';
+    if($diagnostic['code']??null)$message.=' Код TikTok '.$diagnostic['code'].'.';
+    if($diagnostic['request_id']??null)$message.=' Request ID '.$diagnostic['request_id'].'.';
+    return new InvalidArgumentException($message);
+}
+
+function tiktokIntakeBatchLibrary(array $config,string $owner,array $grants,string $advertiser,string $form,?callable $http): string {
+    tiktokRoutingSchema();
+    $known=sql('SELECT library FROM tiktok_bindings WHERE owner=? AND app=? AND advertiser=? AND form=?',
+        [$owner,$config['app_id'],$advertiser,$form])->fetchColumn();
+    if(tiktokId($known))return $known;
+
+    $names=tiktokStoredAccountNames($owner,$config['app_id']);
+    $name=$names[$advertiser]??'';
+    $uniqueName=$name!==''&&count(array_keys($names,$name,true))===1;
+    $verified=sql("SELECT DISTINCT library FROM tiktok_sources WHERE owner=? AND app=? AND advertiser=? AND library<>'' LIMIT 2",
+        [$owner,$config['app_id'],$advertiser])->fetchAll(PDO::FETCH_COLUMN);
+    if(count($verified)===1&&tiktokId($verified[0]))return $verified[0];
+
+    $byAdvertiser=[];$byName=[];
+    $diagnostic=[];
+    try{
+        for($page=1;$page<=3;$page++){
+            $libraries=tiktokLibraries($grants,$advertiser,$page,$http,$diagnostic);
+            foreach($libraries as $library){
+                $id=$library['library_id'];
+                $linked=$library['advertiser_id']??null;
+                if($linked===$advertiser)$byAdvertiser[$id]=$id;
+                if($linked===null&&$uniqueName&&trim($library['library_name']??'')===$name)$byName[$id]=$id;
+            }
+            if(count($libraries)<50)break;
+        }
+    }catch(InvalidArgumentException $e){throw tiktokIntakeDiagnostic($e,$diagnostic);}
+    $matches=$byAdvertiser?:$byName;
+    if(count($matches)!==1)throw new InvalidArgumentException(
+        'Библиотека кабинета не определена однозначно. Укажите её ID через «Подготовить источник TikTok».');
+    return reset($matches);
+}
+
+function tiktokIntakeBatchStep(array $config,string $owner,array $grants,string $advertiser,string $form,string $routeId,string $step,?callable $http=null): array {
+    if(!isset($config['app_id']))throw new InvalidArgumentException('Приложение TikTok не настроено.');
+    if(!tiktokId($advertiser)||!tiktokId($form))throw new InvalidArgumentException('Укажите числовые ID кабинета и формы.');
+    if(!in_array($step,['prepare','enable'],true))throw new InvalidArgumentException('Неизвестный шаг подключения.');
+    tiktokGrantToken($grants,$advertiser);
+    $route=tiktokIntakeRoute($owner,$routeId);
+    tiktokIntakeSchema();
+    $source=sql('SELECT * FROM tiktok_sources WHERE owner=? AND app=? AND advertiser=? AND form=?',
+        [$owner,$config['app_id'],$advertiser,$form])->fetch();
+    if($source&&$source['route']!==$routeId)throw new InvalidArgumentException('Форма уже подключена к другой связке этого кабинета.');
+
+    if($step==='prepare'&&!$source){
+        leadPreparation($routeId,$route,normalize(['lead_id'=>'1','phone'=>'+12025550123']));
+        $library=tiktokIntakeBatchLibrary($config,$owner,$grants,$advertiser,$form,$http);
+        tiktokIntakeSave($config,$owner,$grants,[
+            'advertiser'=>$advertiser,'form'=>$form,'library'=>$library,'route'=>$routeId,
+            'name_field'=>'name','phone_field'=>'phone_number'
+        ],$http);
+        return ['state'=>'prepared','message'=>'Форма проверена. Источник подготовлен.'];
+    }
+    if(!$source)throw new InvalidArgumentException('Сначала подготовьте источник.');
+    if($step==='enable'&&in_array($source['state'],['prepared','paused'],true)){
+        tiktokIntakeEnable($config,$owner,(int)$source['id'],$http);
+        $source=tiktokIntakeSource($config,$owner,(int)$source['id']);
+    }
+    $messages=['active'=>'Приём включён.','prepared'=>'Источник подготовлен.',
+        'paused'=>'На паузе.','registering'=>'Подписка требует сверки.'];
+    return ['state'=>$source['state'],'message'=>$source['message']?:$messages[$source['state']]];
+}
+
+function tiktokIntakeBatchMutation(string $owner): never {
+    try{
+        $config=tiktokConfig();
+        $result=tiktokIntakeBatchStep($config,$owner,tiktokGrants($owner,$config),
+            required($_POST,'advertiser',40),required($_POST,'form',40),
+            required($_POST,'route',80),required($_POST,'step',10),
+            static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,5));
+        audit('tiktok_intake_batch_'.$_POST['step']);
+        jsonReply($result);
+    }catch(InvalidArgumentException $e){
+        jsonReply(['state'=>'blocked','message'=>$e->getMessage()],400);
+    }catch(Throwable $e){
+        error_log('Lead Bridge bulk TikTok intake: '.get_class($e));
+        jsonReply(['state'=>'unknown','message'=>'Результат не подтверждён. Сверьте карточку источника.'],503);
+    }
+}
+
+function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRoute): void {
+    echo '<details'.($selectedRoute!==''?' open':'').'><summary>Подключить общую форму</summary>
+      <form method="post" id="tiktok-intake-batch">'.csrf().'<fieldset class="intake-batch-fields">
+      <p>Выберите кабинеты, на которые расшарена форма. Мост проверит стандартные поля имени и телефона, подберёт библиотеку и подготовит источники.</p>';
+    input('batch_form','Общий Form ID',tiktokIntakeId($_GET['form_id']??null));
+    options('batch_route','Связка для отправки',$routes,$selectedRoute);
+    echo '<fieldset class="intake-batch-fields"><legend>Рекламные кабинеты</legend>
+      <label><input type="checkbox" id="batch-all">Выбрать все</label><div class="intake-batch-accounts">';
+    foreach($accounts as $id=>$label){
+        echo '<label><input type="checkbox" name="batch_account" value="'.h($id).'"><span>'.h($label).'</span><span class="muted" data-batch-result></span></label>';
+    }
+    echo '</div></fieldset><div class="actions"><button type="submit" disabled>Проверить и подготовить</button>
+      <button type="button" class="secondary" id="batch-enable" disabled>Включить приём для готовых кабинетов</button></div>
+      </fieldset><p role="status" id="batch-status"></p><noscript>Для группового подключения включите JavaScript или подготовьте источники по одному.</noscript></form></details>';
+    ?>
+    <script nonce="<?=h($GLOBALS['bridge_nonce'])?>">
+    (() => {
+        const form = document.getElementById('tiktok-intake-batch');
+        const fields = form.querySelector('fieldset');
+        const accounts = [...form.querySelectorAll('[name=batch_account]')];
+        const all = document.getElementById('batch-all');
+        const enable = document.getElementById('batch-enable');
+        const prepare = form.querySelector('[type=submit]');
+        prepare.disabled = false;
+        const status = document.getElementById('batch-status');
+        const ready = new Set();
+        const outputs = new Map(accounts.map(account => [account, account.closest('label').querySelector('[data-batch-result]')]));
+        all.addEventListener('change', () => {
+            for (const account of accounts) account.checked = all.checked;
+        });
+        form.addEventListener('change', () => {
+            const count = accounts.filter(account => account.checked).length;
+            all.checked = count === accounts.length;
+            all.indeterminate = count > 0 && !all.checked;
+            ready.clear();
+            enable.disabled = true;
+            status.textContent = '';
+            for (const output of outputs.values()) output.textContent = '';
+        });
+        async function run(step, selected) {
+            if (!selected.length) {
+                status.textContent = 'Отметьте хотя бы один кабинет.';
+                accounts[0].focus();
+                return;
+            }
+            const values = new FormData(form);
+            const params = new URLSearchParams({
+                op:'tiktok_intake_batch_step', csrf:values.get('csrf'),
+                form:values.get('batch_form'), route:values.get('batch_route'), step
+            });
+            fields.disabled = true;
+            let checked = 0, active = 0, blocked = 0;
+            try {
+                for (const account of selected) {
+                    const output = outputs.get(account);
+                    output.textContent = 'Проверяем…';
+                    params.set('advertiser', account.value);
+                    let result;
+                    try {
+                        const response = await fetch('?page=tiktok', {method:'POST', body:params});
+                        result = await response.json();
+                    } catch {
+                        output.textContent = 'Результат не подтверждён. Сверьте карточку источника.';
+                        ready.delete(account);
+                        status.textContent = 'Подключение остановлено после сбоя. Проверьте карточки источников перед повтором.';
+                        return;
+                    }
+                    if (step === 'prepare' && ['prepared','paused'].includes(result.state)) ready.add(account);
+                    if (step === 'enable') ready.delete(account);
+                    if (result.state === 'active') active++;
+                    else if (!ready.has(account)) blocked++;
+                    output.textContent = result.message;
+                    status.textContent = 'Проверено '+(++checked)+' из '+selected.length
+                        +'. Готовы к включению: '+ready.size+'. Приём включён: '+active+'. Требуют внимания: '+blocked+'.';
+                }
+            } finally {
+                fields.disabled = false;
+                enable.disabled = ready.size === 0;
+            }
+        }
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            ready.clear();
+            enable.disabled = true;
+            for (const output of outputs.values()) output.textContent = '';
+            run('prepare', accounts.filter(account => account.checked));
+        });
+        enable.addEventListener('click', () => run('enable', [...ready]));
+    })();
+    </script>
+    <?php
+}
+
 function tiktokIntakeMutation(string $op,array $user): bool {
+    if($op==='tiktok_intake_batch_step')tiktokIntakeBatchMutation($user['id']);
     if(!in_array($op,['tiktok_intake_save','tiktok_intake_enable','tiktok_intake_pause','tiktok_intake_fields','tiktok_intake_retry'],true))return false;
     $owner=$user['id'];
     $config=tiktokConfig();
@@ -349,7 +535,8 @@ function tiktokIntakeCard(array $user,array $config,array $accounts,string $sele
     echo '<div class="card" id="tiktok-intake"><h2>Приём заявок через TikTok API</h2>';
     if($accounts&&$ownRoutes){
         $selectedRoute=clean($_GET['intake_route']??'',80);
-        echo '<details'.($selectedRoute!==''?' open':'').'><summary>Подготовить источник TikTok</summary><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_intake_save">';
+        tiktokIntakeBatchCard($accounts,$ownRoutes,$selectedRoute);
+        echo '<details><summary>Подготовить источник TikTok</summary><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_intake_save">';
         options('intake_advertiser','Кабинет источника',$accounts,$selected);
         input('intake_form','Form ID источника',tiktokIntakeId($_GET['form_id']??null));
         input('intake_library','ID библиотеки (для общей формы)',tiktokIntakeId($_GET['library']??null),req:false);

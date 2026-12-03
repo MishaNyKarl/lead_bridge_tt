@@ -42,6 +42,16 @@ try{
             ok(sql('SELECT snapshot FROM leads WHERE id=?',[$id])->fetchColumn()===$frozen,'legacy snapshot unchanged '.$type.' '.$mode);
         }
     }
+    $lemonad=['type'=>'lemonad','token'=>'fixture-token'];
+    $rawRoute=array_replace($route,['partner_meta_mode'=>'tiktok_ids']);
+    $body=json_decode(partnerRequest($lemonad,$rawRoute,$payload,'https://leadform.example.com','binom-click')[1],true);
+    $expected=['offerId'=>'123','name'=>$payload['name'],'phone'=>$payload['phone'],'clickid'=>'binom-click',
+        'utm_campaign'=>$payload['campaign_id'],'utm_medium'=>$payload['ad_id'],'utm_content'=>$payload['adgroup_id'],
+        'utm_source'=>'Iform','utm_term'=>$payload['advertiser_id']];
+    ok($body===$expected,'explicit Lemonad mode sends exactly the requested fields and preserves string IDs');
+    unset($payload['advertiser_id']);
+    $missing=json_decode(partnerRequest($lemonad,$rawRoute,$payload,'https://leadform.example.com','binom-click')[1],true);
+    ok($missing['utm_term']==='','missing TikTok advertiser ID remains empty');
     foreach(['v1','v2'] as $version){
         $tracker['version']=$version;
         trackerClick($tracker,$route,$payload,'https://bridge.example.com',function($url,$body,$headers){

@@ -591,3 +591,24 @@ try{
 check(tiktokBcSaveManual('a',$config,$manualId,'Renamed BC',[$c])===$manualId
     &&tiktokBcManualGroups('a')[$manualId]===['name'=>'Renamed BC','ids'=>[$c]],
     'buyer can rename a manual BC and change its cabinet list');
+
+$oauthNamesFetch=static function($url,$body,$headers)use($config,$b,$c){
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    check(parse_url($url,PHP_URL_PATH)==='/open_api/v1.3/oauth2/advertiser/get/'
+        &&$query===['app_id'=>$config['app_id'],'secret'=>$config['secret']]&&$body===null
+        &&$headers===['Access-Token: fixture-token'],'OAuth advertiser list uses documented credentials on the provider request');
+    return reply(['list'=>[
+        ['advertiser_id'=>$b,'advertiser_name'=>'South cabinet'],
+        ['advertiser_id'=>$c,'advertiser_name'=>'North cabinet'],
+        ['advertiser_id'=>'900000000000000001','advertiser_name'=>'Unconnected cabinet'],
+    ]]);
+};
+$nameGrants=[['ids'=>[$b,$c],'token'=>'fixture-token']];
+check(tiktokAccountNames($nameGrants[0],$oauthNamesFetch,$config)===[$b=>'South cabinet',$c=>'North cabinet'],
+    'authorized advertiser listing gives names independently of Business Center read access');
+check(tiktokParseAccountAliases($nameGrants,$b."\tЮг\r\nСеверный цех\t".$c)===[$b=>'Юг',$c=>'Северный цех'],
+    'account aliases accept either copied order and preserve long string IDs');
+try{
+    tiktokParseAccountAliases($nameGrants,"900000000000000001\tUnknown");
+    throw new RuntimeException('Expected unauthorized alias failure');
+}catch(InvalidArgumentException $e){check(str_contains($e->getMessage(),'не подключён'),'account alias cannot label a foreign advertiser');}

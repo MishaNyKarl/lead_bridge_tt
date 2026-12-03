@@ -214,8 +214,13 @@ function tiktokBcCard(array $centers,string $selected,array $accounts): void {
         echo '<p>Добавьте БЦ вручную и распределите уже подключённые кабинеты.</p>';
     }
     tiktokBcManualEditor($accounts);
-    echo '<details><summary>Обновить список из TikTok</summary><form method="post">'.csrf().'<div class="actions">
-        <button class="secondary" name="op" value="tiktok_bc_refresh">Обновить список БЦ</button>';
+    echo '<details><summary>Подписать кабинеты вручную</summary><form method="post">'.csrf().'
+        <input type="hidden" name="op" value="tiktok_account_aliases">
+        <label>Две колонки — ID и название кабинета<textarea name="account_aliases" rows="4" maxlength="100000" required></textarea></label>
+        <p>Скопируйте обе колонки из таблицы и вставьте сюда. Ручные названия действуют в вашем Lead Bridge.</p>
+        <button>Сохранить названия</button></form></details>
+        <details><summary>Обновить список из TikTok</summary><form method="post">'.csrf().'<div class="actions">
+        <button class="secondary" name="op" value="tiktok_refresh_names">Обновить названия кабинетов</button><button class="secondary" name="op" value="tiktok_bc_refresh">Обновить список БЦ</button>';
     if($selected!==''&&empty($centers[$selected]['manual'])){
         echo '<input type="hidden" name="business_center" value="'.h($selected).'"><button class="secondary" name="op" value="tiktok_bc_reload">Обновить кабинеты БЦ</button>';
     }

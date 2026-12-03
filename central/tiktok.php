@@ -291,7 +291,7 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
     if(tiktokIntakeMutation($op,$user))return true;
-    if(in_array($op,['tiktok_bc_refresh','tiktok_bc_choose','tiktok_bc_reload'],true))tiktokBcMutation($op,$user['id']);
+    if(in_array($op,['tiktok_bc_refresh','tiktok_bc_choose','tiktok_bc_reload','tiktok_bc_manual_save'],true))tiktokBcMutation($op,$user['id']);
     if($op==='tiktok_preview_test'){
         tiktokPreviewMutation($user['id'],tiktokConfig(),required($_POST,'preview_advertiser',40),
             required($_POST,'preview_form',40),required($_POST,'preview_lead',40),clean($_POST['preview_route']??'',80));
@@ -385,23 +385,25 @@ function tiktokPage(): void {
     $accounts=array_merge(...array_column($grants,'ids'));
     echo '<p>Подключённых кабинетов: '.count($accounts).'</p></div>';
     $centers=tiktokBcView(tiktokBcSaved($user['id'],$config),$grants);
+    $centers+=tiktokBcManualView(tiktokBcManualGroups($user['id']),$grants);
     $selectedBc=$_SESSION['tiktok_bc']??'';
     if($selectedBc!==''&&!isset($centers[$selectedBc])){
         $selectedBc='';
         unset($_SESSION['tiktok_bc']);
     }
-    tiktokBcCard($centers,$selectedBc);
     $names=tiktokStoredAccountNames($user['id'],$config['app_id']);
     foreach($centers as $center){
         $names+=array_filter($center['accounts'],static fn($name)=>$name!=='');
     }
-    if($selectedBc!=='')$accounts=array_map('strval',array_keys($centers[$selectedBc]['accounts']));
     $labels=[];
     foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
     natcasesort($labels);
+    tiktokBcCard($centers,$selectedBc,$labels);
+    if($selectedBc!=='')$labels=array_intersect_key($labels,$centers[$selectedBc]['accounts']);
     $requested=$_GET['advertiser']??null;
-    $id=tiktokId($requested)&&isset($labels[$requested])?$requested:(string)(array_key_first($labels)??'');
-    echo '<div class="card"><h2>Формы TikTok</h2>';
+    $pick=$_GET['pick_advertiser']??$requested;
+    $id=tiktokId($pick)&&isset($labels[$pick])?$pick:(string)(array_key_first($labels)??'');
+    echo '<div class="card" id="tiktok-forms"><h2>Формы TikTok</h2>';
     if($selectedBc!=='')echo '<p>Кабинетов в выбранном БЦ: '.count($labels).'</p>';
     if(!$labels){
         echo '<p>Выберите другой БЦ или все подключённые кабинеты.</p></div>';

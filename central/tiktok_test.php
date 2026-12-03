@@ -577,3 +577,17 @@ $bcDenied=static fn()=>['code'=>403,'error'=>'','body'=>'{"code":40001,"request_
 [$retained,$ok,$errors]=tiktokBcSync($bcCatalog,$bcGrants,$bcA,true,$bcDenied);
 check($ok===0&&$retained===$bcCatalog&&str_contains($errors[0],'Request ID 0123456789abcdef'),
     'failed BC refresh preserves cache and reports the provider request ID');
+
+$manualId=tiktokBcSaveManual('a',$config,'','Fixture BC',[$b,$c,$b]);
+$manualGroups=tiktokBcManualGroups('a');
+check($manualGroups[$manualId]['ids']===[$b,$c]&&tiktokBcManualGroups('b')===[],
+    'manual BC groups are saved per owner and deduplicate exact string IDs');
+check(array_keys(tiktokBcManualView($manualGroups,[['ids'=>[$b]]])[$manualId]['accounts'])===[$b],
+    'manual BC selection only includes currently authorized advertisers');
+try{
+    tiktokBcSaveManual('a',$config,$manualId,'Wrong account',['900000000000000009']);
+    throw new RuntimeException('Expected advertiser validation');
+}catch(InvalidArgumentException $e){check(tiktokBcManualGroups('a')===$manualGroups,'a foreign cabinet cannot replace manual BC membership');}
+check(tiktokBcSaveManual('a',$config,$manualId,'Renamed BC',[$c])===$manualId
+    &&tiktokBcManualGroups('a')[$manualId]===['name'=>'Renamed BC','ids'=>[$c]],
+    'buyer can rename a manual BC and change its cabinet list');

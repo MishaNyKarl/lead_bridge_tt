@@ -468,6 +468,7 @@ function tiktokPage(): void {
     foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
     natcasesort($labels);
     tiktokBcCard($centers,$selectedBc,$labels);
+    $directory=$labels;
     if($selectedBc!=='')$labels=array_intersect_key($labels,$centers[$selectedBc]['accounts']);
     $requested=$_GET['advertiser']??null;
     $pick=$_GET['pick_advertiser']??$requested;
@@ -476,7 +477,7 @@ function tiktokPage(): void {
     if($selectedBc!=='')echo '<p>Кабинетов в выбранном БЦ: '.count($labels).'</p>';
     if(!$labels){
         echo '<p>Выберите другой БЦ или все подключённые кабинеты.</p></div>';
-        tiktokIntakeCard($user,$config,[],'',$selectedBc!=='');
+        tiktokIntakeCard($user,$config,$directory,'',$centers,$selectedBc);
         tiktokDisconnectForm();
         return;
     }
@@ -492,7 +493,7 @@ function tiktokPage(): void {
     $formId=$_GET['form_id']??'';
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
-    tiktokIntakeCard($user,$config,$labels,$id,$selectedBc!=='');
+    tiktokIntakeCard($user,$config,$directory,$id,$centers,$selectedBc);
     tiktokRoutingCard($user['id'],$config['app_id'],$labels,$id);
     tiktokDeliveryCard($user['id'],$config);
     if(($_GET['check_form']??null)==='1'){

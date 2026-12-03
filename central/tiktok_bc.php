@@ -183,15 +183,19 @@ function tiktokBcManualEditor(array $accounts,string $id='',array $group=[]): vo
     echo '</div></fieldset><button>Сохранить группу БЦ</button></form></details>';
 }
 
+function tiktokBcOptions(array $centers): array {
+    $options=[''=>'Все подключённые кабинеты'];
+    foreach($centers as $id=>$center){
+        $options[$id]=!empty($center['manual'])?$center['name'].' · вручную':($center['name']?:'Business Center').' · '.$id;
+    }
+    return $options;
+}
+
 function tiktokBcCard(array $centers,string $selected,array $accounts): void {
     echo '<div class="card" id="business-centers"><h2>Business Center</h2>';
     if($centers){
-        $options=[''=>'Все подключённые кабинеты'];
-        foreach($centers as $id=>$center){
-            $options[$id]=!empty($center['manual'])?$center['name'].' · вручную':($center['name']?:'Business Center').' · '.$id;
-        }
         echo '<form method="post">'.csrf();
-        options('business_center','Выберите БЦ',$options,$selected,false);
+        options('business_center','Выберите БЦ',tiktokBcOptions($centers),$selected,false);
         echo '<button name="op" value="tiktok_bc_choose">Показать кабинеты</button></form>';
         if($selected!==''){
             $view=$centers[$selected];

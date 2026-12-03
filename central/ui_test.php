@@ -27,3 +27,20 @@ test(str_contains($sheetsGuide,'id="help-sheets"')&&str_contains($sheetsGuide,'G
 test(str_contains($apiGuide,'View details → Link accounts → Advertiser accounts')
     &&str_contains($apiGuide,'Form ID остаётся общим')&&str_contains($apiGuide,'Пилот общей формы')
     &&str_contains($apiGuide,'Включить приём и отправку'),'API help covers form sharing, pilot and explicit activation');
+
+$_SESSION['csrf']='batch-test-token';
+$GLOBALS['bridge_nonce']='batch-test-nonce';
+$_GET=['form_id'=>'9223372036854775808'];
+ob_start();
+tiktokIntakeBatchCard(['9223372036854775809'=>'Север','9223372036854775810'=>'Юг'],['route'=>'Тестовая связка'],'route',[
+    'manual-fixture'=>['name'=>'Северный БЦ','manual'=>true,'accounts'=>['9223372036854775809'=>'','9223372036854775811'=>'']]
+],'manual-fixture');
+$batchHtml=ob_get_clean();
+test(str_contains($batchHtml,'БЦ для группового подключения')
+    &&str_contains($batchHtml,'value="manual-fixture" selected')
+    &&str_contains($batchHtml,'name="batch_form" value="9223372036854775808"'),
+    'bulk form shows the saved center and retains a long Form ID');
+preg_match('/data-batch-centers="([^"]+)"/',$batchHtml,$batchData);
+test(json_decode(html_entity_decode($batchData[1]),true,512,JSON_THROW_ON_ERROR)
+    ===['manual-fixture'=>['9223372036854775809']],
+    'bulk center membership includes only available cabinet IDs as strings');

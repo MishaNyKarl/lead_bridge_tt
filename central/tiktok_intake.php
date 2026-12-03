@@ -389,16 +389,23 @@ function tiktokIntakeBatchMutation(string $owner): never {
     }
 }
 
-function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRoute): void {
+function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRoute,array $centers,string $selectedBc): void {
+    $members=[];
+    foreach($centers as $id=>$center)$members[$id]=array_map('strval',array_keys(array_intersect_key($accounts,$center['accounts'])));
+
     echo '<details'.($selectedRoute!==''?' open':'').'><summary>Подключить общую форму</summary>
-      <form method="post" id="tiktok-intake-batch">'.csrf().'<fieldset class="intake-batch-fields">
+      <form method="post" id="tiktok-intake-batch" data-batch-centers="'.h(json_encode((object)$members,JSON_THROW_ON_ERROR)).'">'.csrf().'<fieldset class="intake-batch-fields">
       <p>Выберите кабинеты, на которые расшарена форма. Мост проверит стандартные поля имени и телефона, подберёт библиотеку и подготовит источники.</p>';
     input('batch_form','Общий Form ID',tiktokIntakeId($_GET['form_id']??null));
     options('batch_route','Связка для отправки',$routes,$selectedRoute);
+    if($centers)options('batch_center','БЦ для группового подключения',tiktokBcOptions($centers),$selectedBc,false);
     echo '<fieldset class="intake-batch-fields"><legend>Рекламные кабинеты</legend>
-      <label><input type="checkbox" id="batch-all">Выбрать все</label><div class="intake-batch-accounts">';
+      <label><input type="checkbox" id="batch-all">Выбрать все показанные</label>
+      <p id="batch-empty" role="status" hidden>В этом БЦ нет доступных кабинетов. Выберите другой БЦ или обновите его кабинеты в разделе Business Center.</p>
+      <div class="intake-batch-accounts" id="batch-accounts">';
     foreach($accounts as $id=>$label){
-        echo '<label><input type="checkbox" name="batch_account" value="'.h($id).'"><span>'.h($label).'</span><span class="muted" data-batch-result></span></label>';
+        $hidden=$selectedBc!==''&&!in_array((string)$id,$members[$selectedBc],true);
+        echo '<label'.($hidden?' hidden':'').'><input type="checkbox" name="batch_account" value="'.h($id).'"><span>'.h($label).'</span><span class="muted" data-batch-result></span></label>';
     }
     echo '</div></fieldset><div class="actions"><button type="submit" disabled>Проверить и подготовить</button>
       <button type="button" class="secondary" id="batch-enable" disabled>Включить приём для готовых кабинетов</button></div>
@@ -410,18 +417,36 @@ function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRou
         const fields = form.querySelector('fieldset');
         const accounts = [...form.querySelectorAll('[name=batch_account]')];
         const all = document.getElementById('batch-all');
+        const center = document.getElementById('field_batch_center');
+        const members = JSON.parse(form.dataset.batchCenters);
+        const empty = document.getElementById('batch-empty');
+        const list = document.getElementById('batch-accounts');
         const enable = document.getElementById('batch-enable');
         const prepare = form.querySelector('[type=submit]');
-        prepare.disabled = false;
         const status = document.getElementById('batch-status');
         const ready = new Set();
         const outputs = new Map(accounts.map(account => [account, account.closest('label').querySelector('[data-batch-result]')]));
+        const visibleAccounts = () => accounts.filter(account => !account.closest('label').hidden);
+        function applyCenter() {
+            const ids = center?.value ? new Set(members[center.value]) : null;
+            for (const account of accounts) account.closest('label').hidden = ids !== null && !ids.has(account.value);
+            const hasAccounts = visibleAccounts().length > 0;
+            empty.hidden = hasAccounts;
+            list.hidden = !hasAccounts;
+            all.disabled = prepare.disabled = !hasAccounts;
+        }
+        applyCenter();
+        center?.addEventListener('change', () => {
+            for (const account of accounts) account.checked = false;
+            applyCenter();
+        });
         all.addEventListener('change', () => {
-            for (const account of accounts) account.checked = all.checked;
+            for (const account of visibleAccounts()) account.checked = all.checked;
         });
         form.addEventListener('change', () => {
-            const count = accounts.filter(account => account.checked).length;
-            all.checked = count === accounts.length;
+            const visible = visibleAccounts();
+            const count = visible.filter(account => account.checked).length;
+            all.checked = count > 0 && count === visible.length;
             all.indeterminate = count > 0 && !all.checked;
             ready.clear();
             enable.disabled = true;
@@ -431,7 +456,7 @@ function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRou
         async function run(step, selected) {
             if (!selected.length) {
                 status.textContent = 'Отметьте хотя бы один кабинет.';
-                accounts[0].focus();
+                visibleAccounts()[0]?.focus();
                 return;
             }
             const values = new FormData(form);
@@ -474,7 +499,7 @@ function tiktokIntakeBatchCard(array $accounts,array $routes,string $selectedRou
             ready.clear();
             enable.disabled = true;
             for (const output of outputs.values()) output.textContent = '';
-            run('prepare', accounts.filter(account => account.checked));
+            run('prepare', visibleAccounts().filter(account => account.checked));
         });
         enable.addEventListener('click', () => run('enable', [...ready]));
     })();
@@ -523,7 +548,8 @@ function tiktokIntakeFormFields(string $name,string $phone): void {
     input('intake_name','Ключ имени',$name,req:false);
     input('intake_phone','Ключ телефона',$phone);
 }
-function tiktokIntakeCard(array $user,array $config,array $accounts,string $selected,bool $filterSources=false): void {
+function tiktokIntakeCard(array $user,array $config,array $directory,string $selected,array $centers=[],string $selectedBc=''): void {
+    $accounts=$selectedBc===''?$directory:array_intersect_key($directory,$centers[$selectedBc]['accounts']);
     tiktokIntakeSchema();
     $owner=$user['id'];
     $app=$config['app_id'];
@@ -533,9 +559,11 @@ function tiktokIntakeCard(array $user,array $config,array $accounts,string $sele
         if(ownerOf($id)===$owner&&!empty($route['active']))$ownRoutes[$id]=$route['name'];
     }
     echo '<div class="card" id="tiktok-intake"><h2>Приём заявок через TikTok API</h2>';
-    if($accounts&&$ownRoutes){
+    if($directory&&$ownRoutes){
         $selectedRoute=clean($_GET['intake_route']??'',80);
-        tiktokIntakeBatchCard($accounts,$ownRoutes,$selectedRoute);
+        tiktokIntakeBatchCard($directory,$ownRoutes,$selectedRoute,$centers,$selectedBc);
+    }else echo '<p>Подключите кабинет TikTok и включите связку.</p>';
+    if($accounts&&$ownRoutes){
         echo '<details><summary>Подготовить источник TikTok</summary><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_intake_save">';
         options('intake_advertiser','Кабинет источника',$accounts,$selected);
         input('intake_form','Form ID источника',tiktokIntakeId($_GET['form_id']??null));
@@ -544,13 +572,13 @@ function tiktokIntakeCard(array $user,array $config,array $accounts,string $sele
         echo '<p>По умолчанию используются ключи name и phone_number. Для других полей укажите ключи из отчёта TikTok.</p>';
         tiktokIntakeFormFields('name','phone_number');
         echo '<button>Подготовить приём</button></form></details>';
-    }else echo '<p>Подключите кабинет TikTok и включите связку.</p>';
+    }
     $sources=isAdmin()
         ?sql('SELECT * FROM tiktok_sources WHERE app=? ORDER BY id DESC',[$app])
         :sql('SELECT * FROM tiktok_sources WHERE app=? AND owner=? ORDER BY id DESC',[$app,$owner]);
     $states=['prepared'=>'Подготовлен','registering'=>'Подписка требует сверки','active'=>'Приём включён','paused'=>'На паузе'];
     foreach($sources as $source){
-        if($filterSources&&!isset($accounts[$source['advertiser']]))continue;
+        if($selectedBc!==''&&!isset($accounts[$source['advertiser']]))continue;
         $id=$source['id'];
         $canChange=$source['owner']===$owner;
         $route=$routes[$source['route']]['name']??'Связка недоступна';

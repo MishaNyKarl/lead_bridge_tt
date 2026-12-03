@@ -523,7 +523,7 @@ function tiktokIntakeFormFields(string $name,string $phone): void {
     input('intake_name','Ключ имени',$name,req:false);
     input('intake_phone','Ключ телефона',$phone);
 }
-function tiktokIntakeCard(array $user,array $config,array $accounts,string $selected): void {
+function tiktokIntakeCard(array $user,array $config,array $accounts,string $selected,bool $filterSources=false): void {
     tiktokIntakeSchema();
     $owner=$user['id'];
     $app=$config['app_id'];
@@ -550,6 +550,7 @@ function tiktokIntakeCard(array $user,array $config,array $accounts,string $sele
         :sql('SELECT * FROM tiktok_sources WHERE app=? AND owner=? ORDER BY id DESC',[$app,$owner]);
     $states=['prepared'=>'Подготовлен','registering'=>'Подписка требует сверки','active'=>'Приём включён','paused'=>'На паузе'];
     foreach($sources as $source){
+        if($filterSources&&!isset($accounts[$source['advertiser']]))continue;
         $id=$source['id'];
         $canChange=$source['owner']===$owner;
         $route=$routes[$source['route']]['name']??'Связка недоступна';

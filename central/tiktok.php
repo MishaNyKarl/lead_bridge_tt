@@ -23,7 +23,7 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
         }
         $query+=$context;
         $event=['at'=>gmdate('c'),'path'=>$path,'result'=>$outcome,'ms'=>(int)((hrtime(true)-$started)/1000000)];
-        foreach(['advertiser_id','library_id','page_id','page'] as $key){
+        foreach(['advertiser_id','library_id','page_id','bc_id','page'] as $key){
             if(tiktokId($query[$key]??null))$event[$key]=$query[$key];
         }
         $app=$body['app_id']??tiktokConfig()['app_id']??null;
@@ -291,6 +291,7 @@ function tiktokStoredAccountNames(string $owner,string $appId): array {
 function tiktokMutation(string $op,array $user): bool {
     if(in_array($op,['tiktok_bind_simulation','tiktok_run_simulation'],true))tiktokRoutingMutation($op,$user);
     if(tiktokIntakeMutation($op,$user))return true;
+    if(in_array($op,['tiktok_bc_refresh','tiktok_bc_choose','tiktok_bc_reload'],true))tiktokBcMutation($op,$user['id']);
     if($op==='tiktok_preview_test'){
         tiktokPreviewMutation($user['id'],tiktokConfig(),required($_POST,'preview_advertiser',40),
             required($_POST,'preview_form',40),required($_POST,'preview_lead',40),clean($_POST['preview_route']??'',80));
@@ -348,7 +349,8 @@ function tiktokMutation(string $op,array $user): bool {
         tiktokSchema();
         opsRecheck();
         sql('DELETE FROM tiktok_grants WHERE owner=?',[$user['id']]);
-        sql('DELETE FROM settings WHERE k=?',['tiktok_names_'.$user['id']]);
+        sql('DELETE FROM settings WHERE k IN (?,?)',['tiktok_names_'.$user['id'],'tiktok_bc_'.$user['id']]);
+        unset($_SESSION['tiktok_bc']);
         audit('tiktok_disconnect');
         redirect('?page=tiktok');
     }
@@ -381,14 +383,37 @@ function tiktokPage(): void {
         return;
     }
     $accounts=array_merge(...array_column($grants,'ids'));
+    echo '<p>Подключённых кабинетов: '.count($accounts).'</p></div>';
+    $centers=tiktokBcView(tiktokBcSaved($user['id'],$config),$grants);
+    $selectedBc=$_SESSION['tiktok_bc']??'';
+    if($selectedBc!==''&&!isset($centers[$selectedBc])){
+        $selectedBc='';
+        unset($_SESSION['tiktok_bc']);
+    }
+    tiktokBcCard($centers,$selectedBc);
     $names=tiktokStoredAccountNames($user['id'],$config['app_id']);
+    foreach($centers as $center){
+        $names+=array_filter($center['accounts'],static fn($name)=>$name!=='');
+    }
+    if($selectedBc!=='')$accounts=array_map('strval',array_keys($centers[$selectedBc]['accounts']));
     $labels=[];
     foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
     natcasesort($labels);
-    $accounts=array_map('strval',array_keys($labels));
     $requested=$_GET['advertiser']??null;
-    $id=tiktokId($requested)?$requested:$accounts[0];
-    echo '<p>Доступных кабинетов: '.count($accounts).'</p><form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_refresh_names"><button class="secondary">Обновить названия кабинетов</button></form><form method="get"><input type="hidden" name="page" value="tiktok">';
+    $id=tiktokId($requested)&&isset($labels[$requested])?$requested:(string)(array_key_first($labels)??'');
+    echo '<div class="card"><h2>Формы TikTok</h2>';
+    if($selectedBc!=='')echo '<p>Кабинетов в выбранном БЦ: '.count($labels).'</p>';
+    if(!$labels){
+        echo '<p>Выберите другой БЦ или все подключённые кабинеты.</p></div>';
+        tiktokIntakeCard($user,$config,[],'',$selectedBc!=='');
+        tiktokDisconnectForm();
+        return;
+    }
+    if($requested!==null&&$requested!==$id){
+        echo '<p role="status">Кабинет из ссылки отсутствует в текущем списке. Выберите доступный кабинет или другой БЦ.</p>';
+        $requested=null;
+    }
+    echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="tiktok_refresh_names"><button class="secondary">Обновить названия кабинетов</button></form><form method="get"><input type="hidden" name="page" value="tiktok">';
     options('advertiser','Рекламный кабинет',$labels,$id);
     $library=$_GET['library']??'';
     echo '<label>ID библиотеки форм Business Center (необязательно)<input name="library" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($library)?$library:'').'"></label>';
@@ -396,7 +421,7 @@ function tiktokPage(): void {
     $formId=$_GET['form_id']??'';
     echo '<label>Form ID для прямой проверки (необязательно)<input name="form_id" inputmode="numeric" pattern="[0-9]{1,40}" maxlength="40" value="'.h(tiktokId($formId)?$formId:'').'"></label>';
     echo '<div class="actions"><button>Загрузить формы</button><button class="secondary" name="discover" value="1">Найти библиотеки Business Center</button><button class="secondary" name="check_form" value="1">Проверить Form ID</button></div></form></div>';
-    tiktokIntakeCard($user,$config,$labels,$id);
+    tiktokIntakeCard($user,$config,$labels,$id,$selectedBc!=='');
     tiktokRoutingCard($user['id'],$config['app_id'],$labels,$id);
     tiktokDeliveryCard($user['id'],$config);
     if(($_GET['check_form']??null)==='1'){
@@ -410,7 +435,7 @@ function tiktokPage(): void {
         return;
     }
     echo '<div class="card"><h2>Опубликованные формы</h2>';
-    if(!isset($_GET['advertiser'])){
+    if($requested===null){
         echo '<p>Выберите кабинет и нажмите «Загрузить формы».</p>';
     }else{
         $diagnostic=[];
@@ -515,7 +540,7 @@ function tiktokShowJournal(string $owner): void {
     foreach($rows as $stored){
         $event=json_decode($stored,true,512,JSON_THROW_ON_ERROR);
         echo '<tr><td>'.h(displayDate($event['at'])).'</td><td><code>'.h($event['path']).'</code>';
-        foreach(['app_id'=>'Приложение','advertiser_id'=>'Кабинет','library_id'=>'Библиотека','page_id'=>'Форма','page'=>'Страница'] as $key=>$label){
+        foreach(['app_id'=>'Приложение','bc_id'=>'Business Center','advertiser_id'=>'Кабинет','library_id'=>'Библиотека','page_id'=>'Форма','page'=>'Страница'] as $key=>$label){
             if(isset($event[$key]))echo '<br>'.h($label.' '.$event[$key]);
         }
         echo '</td><td>'.h($event['result'].' · '.$event['ms'].' мс');

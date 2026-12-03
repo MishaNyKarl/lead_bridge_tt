@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.0';
+const BRIDGE_VERSION = '1.20.1';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -73,6 +73,7 @@ require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__
 require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
 require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
+require_once __DIR__.'/tiktok_bc.php'; // __TIKTOK_BC_MODULE__
 require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
 require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__
 require_once __DIR__.'/tiktok_preview.php'; // __TIKTOK_PREVIEW_MODULE__
@@ -604,6 +605,8 @@ HTML;
         <li>Откройте источник и выберите «Включить приём и отправку». Когда TikTok подтвердит подписку, новые лиды будут проверяться через API и появляться в «Журнале лидов». Для источника видны последние уведомления и причины отказов.</li>
         <li>Для временной остановки нажмите «Приостановить приём». Лиды, уже переданные в рабочую очередь, продолжают обрабатываться.</li>
       </ol>
+      <h3>Переключайтесь между Business Center</h3>
+      <p>В разделе TikTok нажмите «Найти мои Business Center». Выберите БЦ и нажмите «Показать кабинеты». В списках форм и настройки приёма будут только подключённые кабинеты выбранного БЦ. Для другого входа TikTok нажмите «Добавить кабинеты или обновить доступ», затем обновите список БЦ.</p>
       <h3>Подключите общую форму к нескольким кабинетам</h3>
       <p>Откройте «TikTok → Приём заявок через TikTok API → Подключить общую форму». Укажите один Form ID и связку, отметьте кабинеты и нажмите «Проверить и подготовить». Мост проверит форму и покажет результат по каждому кабинету. После проверки нажмите «Включить приём для готовых кабинетов».</p>
       <h3>Пилот общей формы</h3>

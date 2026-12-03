@@ -537,3 +537,43 @@ check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batch
 $nextForm='9223372036854775999';
 check(tiktokIntakeBatchLibrary($config,'a',$batchGrants,$batchAdvertisers[0],$nextForm,$unexpected)
     ===$batchLibraries[$batchAdvertisers[0]],'new shared form reuses the known cabinet library even without catalog access');
+
+$bcA='9223372036854776011';$bcB='9223372036854776012';
+$bcGrants=[['token'=>'bc-token-a','ids'=>[$b]],['token'=>'bc-token-b','ids'=>[$c]]];
+$bcCalls=[];
+$bcHttp=static function($url,$body,$headers)use($bcA,$bcB,$b,$c,&$bcCalls){
+    $path=parse_url($url,PHP_URL_PATH);
+    parse_str(parse_url($url,PHP_URL_QUERY),$query);
+    $token=$headers[0];
+    $page=(int)$query['page'];
+    $bcCalls[]=[$path,$token,$page,$query['bc_id']??''];
+    if(str_ends_with($path,'/bc/get/')){
+        $id=$token==='Access-Token: bc-token-a'?$bcA:$bcB;
+        $total=$id===$bcA?2:1;
+        if($page===2)$id=$bcB;
+        return reply(['list'=>[['bc_info'=>['bc_id'=>$id,'name'=>$id===$bcA?'Alpha':'Beta']]],
+            'page_info'=>['page'=>$page,'total_page'=>$total]]);
+    }
+    check($query['asset_type']==='ADVERTISER','BC discovery restricts assets to advertisers');
+    return reply(['list'=>[['asset_id'=>$b,'asset_name'=>'Cabinet A'],['asset_id'=>$c,'asset_name'=>'Cabinet B']],
+        'page_info'=>['page'=>1,'total_page'=>1]]);
+};
+[$bcCatalog,$ok,$errors]=tiktokBcSync([],$bcGrants,'',false,$bcHttp);
+check($ok===2&&!$errors&&count($bcCalls)===3,'BC discovery follows pagination and all OAuth grants');
+$bcView=tiktokBcView($bcCatalog,$bcGrants);
+check(array_keys($bcView)===[$bcA,$bcB]&&!$bcView[$bcA]['loaded'],'BCs merge without pulling account inventories');
+[$bcCatalog,$ok,$errors]=tiktokBcSync($bcCatalog,$bcGrants,$bcA,false,$bcHttp);
+check($ok===1&&!$errors&&tiktokBcView($bcCatalog,$bcGrants)[$bcA]['accounts']===[$b=>'Cabinet A'],
+    'BC accounts must have advertiser permission on the same token');
+[$bcCatalog,$ok,$errors]=tiktokBcSync($bcCatalog,$bcGrants,$bcB,false,$bcHttp);
+check($ok===2&&!$errors&&tiktokBcView($bcCatalog,$bcGrants)[$bcB]['accounts']===[$b=>'Cabinet A',$c=>'Cabinet B'],
+    'shared BC combines advertisers authorized on their respective OAuth tokens');
+[$cached,$ok,$errors]=tiktokBcSync($bcCatalog,$bcGrants,$bcA,false,$unexpected);
+check($ok===0&&!$errors&&$cached===$bcCatalog,'switching to a cached center skips provider calls');
+check(!isset(tiktokBcView($bcCatalog,[$bcGrants[1]])[$bcA])
+    &&tiktokBcView($bcCatalog,[$bcGrants[1]])[$bcB]['accounts']===[$c=>'Cabinet B'],
+    'expired or removed grants cannot expose cached centers or advertisers');
+$bcDenied=static fn()=>['code'=>403,'error'=>'','body'=>'{"code":40001,"request_id":"0123456789abcdef"}'];
+[$retained,$ok,$errors]=tiktokBcSync($bcCatalog,$bcGrants,$bcA,true,$bcDenied);
+check($ok===0&&$retained===$bcCatalog&&str_contains($errors[0],'Request ID 0123456789abcdef'),
+    'failed BC refresh preserves cache and reports the provider request ID');

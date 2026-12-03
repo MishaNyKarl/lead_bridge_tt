@@ -24,6 +24,7 @@ source=source.replace("require_once __DIR__.'/partner_poll.php'; // __POLL_MODUL
 source=source.replace("require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__",(root/'overview.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__",(root/'google_sheets.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__",(root/'tiktok.php').read_text(encoding='utf-8').removeprefix('<?php'))
+source=source.replace("require_once __DIR__.'/tiktok_bc.php'; // __TIKTOK_BC_MODULE__",(root/'tiktok_bc.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__",(root/'tiktok_routing.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__",(root/'tiktok_delivery.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok_preview.php'; // __TIKTOK_PREVIEW_MODULE__",(root/'tiktok_preview.php').read_text(encoding='utf-8').removeprefix('<?php'))

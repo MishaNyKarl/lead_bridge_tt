@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.5';
+const BRIDGE_VERSION = '1.20.6';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -598,6 +598,7 @@ HTML;
       <h3>Проверьте доставку на отдельной форме</h3>
       <p>Администратор включает «Проверку доставки TikTok». В кабинете создайте отдельную форму Lead Bridge Test без рекламы и интеграций. В карточке «Проверка доставки TikTok» выберите её кабинет, введите Form ID и нажмите «Подписаться и создать тестовый лид».</p>
       <p>После получения события обновите страницу и откройте «Предварительный просмотр тестового лида». Мост прочитает ответы через TikTok API и покажет, прошёл ли телефон проверку. Если привязки нет или нужно проверить другую связку, выберите её и нажмите «Проверить без отправки». Выбор действует только на этот прогон. Если TikTok вернул тестовый номер в неверном формате, мост проверит параметры связки с подставным номером.</p>
+      <p>Если заявка есть в TikTok, но её нет в Lead Bridge, передайте администратору Lead ID и время создания. Администратор найдёт его в «TikTok → Проверка доставки TikTok → Журнал доставки TikTok» и сверит, дошёл ли вебхук, ответил ли TikTok API и попал ли лид в очередь.</p>
       <h3>Включите приём из рабочей формы</h3>
       <ol>
         <li>В карточке связки нажмите «Подключить форму к этой связке». Откроется «TikTok → Приём заявок через TikTok API». Выберите кабинет, укажите Form ID и сверьте связку. Для общей формы укажите ID библиотеки этого кабинета.</li>
@@ -918,6 +919,7 @@ function main(): void {
         ||tiktokDeliveryNotificationRequest($_SERVER)){
         tiktokDeliveryEndpoint();
     }
+    tiktokDeliveryTraceUnrecognized();
     if(isset($_GET['health']))jsonReply(['status'=>'online','version'=>BRIDGE_VERSION]);
     if($_SERVER['REQUEST_METHOD']==='POST'&&str_starts_with(strtolower($_SERVER['CONTENT_TYPE']??''),'application/json'))api();
     if(!in_array($_SERVER['REQUEST_METHOD'],['GET','POST'])){http_response_code(405);return;}panel();

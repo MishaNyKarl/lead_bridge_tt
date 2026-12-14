@@ -18,6 +18,10 @@ foreach(['a','b'] as $k){
  stage($lead['receipt'],'sent',['click_id'=>'CLICK_'.$k,'partner_id'=>'REF_'.$k,'response'=>seal(['body'=>'PRIVATE_RESPONSE_'.$k])]);
 }
 tiktokIntakeSchema();
+setting('tiktok_config',seal(['app_id'=>'123','secret'=>'fixture-webhook-secret','revision'=>'test']));
+$owner='buyer_a';
+sql("INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state,subscription)
+    VALUES('123',?,'7654256692209008661','7714724138950328584','','route_a','name','phone_number','active','7714702510124105746')",[$owner]);
 foreach(['a'=>'duplicate','b'=>'queued'] as $k=>$state){
  sql("INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state)
       VALUES('123',?,?,'456','',?,'name','phone_number','active')",['buyer_'.$k,$k==='a'?'10':'20','route_'.$k]);
@@ -76,6 +80,27 @@ try:
  with sqlite3.connect(work/'bridge.sqlite') as sheets:
   sheets.execute('DELETE FROM sheet_sources')
  b.login('buyer-b','buyer-password-123')
+ # Recognized webhooks and malformed header sets are recorded at the actual HTTP entry point.
+ webhook=Client()
+ event=json.dumps({'lead_id':'7715740789908865301','advertiser_id':'7654256692209008661',
+                   'page_id':'7714724138950328584','phone':'PRIVATE_CONTACT'}).encode()
+ headers={'Content-Type':'application/json','X-TT-LOGID':'20261201163727F28FFD71AF3692E6E522','CF-Ray':'a69d6b351a5ed22a-FRA'}
+ assert_ok(webhook.req(data=event,headers=headers)[0]==200,'TikTok webhook reaches the intake route')
+ assert_ok(webhook.req(data=event,headers=dict(headers,**{'X-TT-LOGID':'invalid','X-TT-Signature':'PRIVATE_SIGNATURE'}))[0]==401,
+           'malformed webhook falls through to the existing API rejection')
+ assert_ok(webhook.req(data=event,headers=dict(headers,**{'TikTok-Signature':'PRIVATE_SIGNATURE'}))[0]==401,
+           'malformed signature is rejected')
+ missing=event.replace(b'7714724138950328584',b'7714724138950328580')
+ assert_ok(webhook.req(data=missing,headers=headers)[0]==503,'a webhook without a matching source is not acknowledged')
+
+ trace=admin.req('?page=tiktok&delivery_lead=7715740789908865301')[1]
+ assert_ok('Уведомление принято' in trace and 'a69d6b351a5ed22a-FRA' in trace and 'PRIVATE_CONTACT' not in trace,
+           'admin can trace exact lead and edge request without contact data')
+ trace=admin.req('?page=tiktok')[1]
+ assert_ok('Запрос с признаками TikTok прошёл мимо обработчика вебхуков' in trace and 'Неверный формат подписи' in trace
+           and 'Источник не найден' in trace and 'PRIVATE_SIGNATURE' not in trace,
+           'unrecognized and rejected requests appear without raw signatures')
+ assert_ok('id="tiktok-delivery-trace"' not in a.req('?page=tiktok')[1],'buyer cannot view global webhook diagnostics')
  # Persistent session cookie and private storage survive inactivity and server restart.
  assert_ok(any('Max-Age=2592000' in v and 'secure' in v.lower() and 'httponly' in v.lower() and 'SameSite=Strict' in v for v in a.cookies),'persistent secure cookie has 30-day lifetime')
  saved_cookie=a.cookie

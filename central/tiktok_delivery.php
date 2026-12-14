@@ -36,6 +36,62 @@ function tiktokDeliveryProbeLog(array $server,string $handler,string $result,arr
     if($testLead!=='')$diagnostic['test_lead_fields']=tiktokDeliveryTestLeadFields($packet,$testLead);
     error_log('Lead Bridge TikTok ingress '.json_encode($diagnostic,JSON_THROW_ON_ERROR));
 }
+function tiktokDeliveryTraceSchema(): void {
+    db()->exec("CREATE TABLE IF NOT EXISTS tiktok_delivery_trace (
+        id INTEGER PRIMARY KEY, phase TEXT NOT NULL, received TEXT NOT NULL, lead TEXT NOT NULL, data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tiktok_delivery_trace_phase ON tiktok_delivery_trace(phase,id);
+    CREATE INDEX IF NOT EXISTS tiktok_delivery_trace_lead ON tiktok_delivery_trace(lead,id);");
+}
+function tiktokDeliveryTrace(string $phase,string $result,array $ids=[],array $metrics=[],array $server=[]): void {
+    try {
+        $entry=['result'=>$result];
+        foreach(['lead_id','advertiser_id','page_id','library_id','subscription_id'] as $key){
+            $value=$ids[$key]??null;
+            if(is_string($value)&&preg_match('/^[0-9]{16,40}$/D',$value))$entry[$key]=$value;
+        }
+        foreach(['http','provider_code'] as $key){
+            if(is_int($metrics[$key]??null))$entry[$key]=$metrics[$key];
+        }
+        foreach(['webhook_request_id'=>$server['HTTP_X_TT_LOGID']??$metrics['webhook_request_id']??null,
+                 'api_request_id'=>$metrics['api_request_id']??null] as $key=>$value){
+            if(is_string($value)&&preg_match('/^[a-f0-9]{16,64}$/Di',$value))$entry[$key]=$value;
+        }
+        $ray=$server['HTTP_CF_RAY']??'';
+        if(is_string($ray)&&preg_match('/^[a-f0-9]{16}(?:-[a-z]{3})?$/Di',$ray))$entry['cf_ray']=$ray;
+        tiktokDeliveryTraceSchema();
+        sql('INSERT INTO tiktok_delivery_trace(phase,received,lead,data) VALUES(?,?,?,?)',
+            [$phase,gmdate('c'),$entry['lead_id']??'',json_encode($entry,JSON_THROW_ON_ERROR)]);
+        sql('DELETE FROM tiktok_delivery_trace WHERE phase=? AND id<=(SELECT id FROM tiktok_delivery_trace
+            WHERE phase=? ORDER BY id DESC LIMIT 1 OFFSET 1000)',[$phase,$phase]);
+    }catch(Throwable $e){
+        // Diagnostics must not change the webhook acknowledgement or worker state.
+        error_log('Lead Bridge TikTok: не удалось записать этап доставки');
+    }
+}
+function tiktokDeliverySourceIds(array $source): array {
+    return ['lead_id'=>$source['lead'],'advertiser_id'=>$source['advertiser'],'page_id'=>$source['form'],
+        'library_id'=>$source['library'],'subscription_id'=>$source['subscription']];
+}
+function tiktokDeliveryReply(array $response,int $http,string $result,array $packet=[]): never {
+    $ids=[];
+    foreach(tiktokIntakeContext($packet) as $key=>$values){
+        $unique=array_unique($values,SORT_STRING);
+        if(count($unique)===1)$ids[$key]=reset($unique);
+    }
+    $ids['page_id']??=$ids['form_id']??null;
+    tiktokDeliveryTrace($http<400?'webhook':'rejected',$result,$ids,['http'=>$http],$_SERVER);
+    jsonReply($response,$http);
+}
+function tiktokDeliveryTraceUnrecognized(): void {
+    if(($_SERVER['REQUEST_METHOD']??'')!=='POST'||isset($_SERVER['HTTP_X_BRIDGE_SECRET'])
+        ||parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH)!=='/action.php')return;
+    if(!isset($_SERVER['HTTP_X_TT_LOGID'])&&!isset($_SERVER['HTTP_WEBHOOK_SCHEMA_VERSION'])
+        &&!isset($_SERVER['HTTP_X_TIKTOK_SIGNATURE'])&&!isset($_SERVER['HTTP_X_TT_SIGNATURE']))return;
+    register_shutdown_function(static function(): void {
+        tiktokDeliveryTrace('rejected','unrecognized_webhook_headers',[],['http'=>http_response_code()],$_SERVER);
+    });
+}
 function tiktokDeliveryTestLeadFields(array $packet,string $lead,int $depth=0,string $parent=''): array {
     if($depth===8)return [];
     $keys=[];
@@ -159,54 +215,104 @@ function tiktokDeliveryRecord(string $app,string $body,string $logId): void {
     sql('DELETE FROM tiktok_delivery_probe WHERE rowid IN (SELECT rowid FROM tiktok_delivery_probe WHERE app=? AND owner=? ORDER BY rowid DESC LIMIT -1 OFFSET 100)',[$app,$owner]);
 }
 function tiktokDeliveryEndpoint(): never {
-    if($_SERVER['REQUEST_METHOD']!=='POST')jsonReply(['status'=>'method_not_allowed'],405);
+    if($_SERVER['REQUEST_METHOD']!=='POST')tiktokDeliveryReply(['status'=>'method_not_allowed'],405,'method_not_allowed');
     $config=tiktokConfig();
-    if(!$config)jsonReply(['status'=>'disabled'],404);
+    if(!$config)tiktokDeliveryReply(['status'=>'disabled'],404,'disabled');
     $probe=tiktokDeliveryEnabled($config);
     $body=file_get_contents('php://input',false,null,0,65537);
     if($body===false||strlen($body)>65536){
         tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_size');
-        jsonReply(['status'=>'invalid_size'],413);
+        tiktokDeliveryReply(['status'=>'invalid_size'],413,'invalid_size');
     }
     $signature=tiktokDeliverySignatureStatus($body,$_SERVER['HTTP_TIKTOK_SIGNATURE']??'',$config['secret'],time());
     if($signature==='missing_signature'&&!isset($_SERVER['HTTP_TIKTOK_SIGNATURE'])&&tiktokDeliveryNotificationRequest($_SERVER)){
         try{$packet=tiktokDeliveryPacket($body);}
         catch(InvalidArgumentException|JsonException $e){
             tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_notification');
-            jsonReply(['status'=>'invalid_event'],400);
+            tiktokDeliveryReply(['status'=>'invalid_event'],400,'invalid_event');
         }
         $matchedLead=null;
         if($probe&&tiktokDeliveryMatchNotification($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'],$matchedLead)){
             tiktokDeliveryProbeLog($_SERVER,'tiktok','test_lead_matched',$packet,$matchedLead);
-            jsonReply(['status'=>'ok']);
+            tiktokDeliveryReply(['status'=>'ok'],200,'test_lead_matched',$packet);
         }
-        $accepted=tiktokIntakeHint($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID']);
-        if($accepted===true)jsonReply(['status'=>'ok']);
+        $accepted=tiktokIntakeHint($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID'],$outcome);
+        if($accepted===true)tiktokDeliveryReply(['status'=>'ok'],200,$outcome,$packet);
         tiktokDeliveryProbeLog($_SERVER,'tiktok','unmatched_notification',$packet);
-        jsonReply(['status'=>'notification_not_queued'],503);
+        tiktokDeliveryReply(['status'=>'notification_not_queued'],503,$outcome,$packet);
     }
     if($signature!=='verified'){
         tiktokDeliveryProbeLog($_SERVER,'tiktok',$signature);
-        jsonReply(['status'=>'invalid_signature'],401);
+        tiktokDeliveryReply(['status'=>'invalid_signature'],401,$signature);
     }
     try {
-        $accepted=tiktokIntakeHint($config['app_id'],tiktokDeliveryPacket($body),$_SERVER['HTTP_X_TT_LOGID']??'');
-        if($accepted===true)jsonReply(['status'=>'ok']);
-        if($accepted===false)jsonReply(['status'=>'notification_not_queued'],503);
-        if(!$probe)jsonReply(['status'=>'no_matching_source'],404);
+        $packet=tiktokDeliveryPacket($body);
+        $accepted=tiktokIntakeHint($config['app_id'],$packet,$_SERVER['HTTP_X_TT_LOGID']??'',$outcome);
+        if($accepted===true)tiktokDeliveryReply(['status'=>'ok'],200,$outcome,$packet);
+        if($accepted===false)tiktokDeliveryReply(['status'=>'notification_not_queued'],503,$outcome,$packet);
+        if(!$probe)tiktokDeliveryReply(['status'=>'no_matching_source'],404,$outcome,$packet);
         tiktokDeliveryRecord($config['app_id'],$body,$_SERVER['HTTP_X_TT_LOGID']??'');
     }
     catch(InvalidArgumentException|JsonException $e){
         tiktokDeliveryProbeLog($_SERVER,'tiktok','invalid_event');
-        jsonReply(['status'=>'invalid_event'],400);
+        tiktokDeliveryReply(['status'=>'invalid_event'],400,'invalid_event');
     }
     tiktokDeliveryProbeLog($_SERVER,'tiktok','accepted');
-    jsonReply(['status'=>'ok']);
+    tiktokDeliveryReply(['status'=>'ok'],200,'probe_only',$packet);
+}
+function tiktokDeliveryTraceCard(): void {
+    if(!isAdmin())return;
+    tiktokDeliveryTraceSchema();
+    $lead=tiktokId($_GET['delivery_lead']??null)?$_GET['delivery_lead']:'';
+    $rows=$lead===''
+        ?sql('SELECT * FROM tiktok_delivery_trace ORDER BY id DESC LIMIT 50')
+        :sql('SELECT * FROM tiktok_delivery_trace WHERE lead=? ORDER BY id DESC LIMIT 50',[$lead]);
+    $phases=['webhook'=>'Входящий вебхук','rejected'=>'Отказ на входе','api'=>'Запрос к TikTok','worker'=>'Обработка лида'];
+    $labels=[
+        'received'=>'Уведомление принято','received_paused'=>'Принято, источник на паузе',
+        'duplicate_webhook'=>'Повтор уведомления','test_lead_matched'=>'Получен тестовый лид',
+        'probe_only'=>'Только проверка доставки','source_not_found'=>'Источник не найден',
+        'ambiguous_source'=>'Найдено несколько источников','source_registering'=>'Подписка ещё не подтверждена',
+        'app_mismatch'=>'Другое приложение','missing_identifiers'=>'Не хватает идентификаторов',
+        'conflicting_identifiers'=>'Идентификаторы противоречат друг другу','queue_full'=>'Очередь источника заполнена',
+        'invalid_event'=>'Формат уведомления отклонён','invalid_size'=>'Слишком большой запрос',
+        'missing_signature'=>'Нет подписи','invalid_signature_format'=>'Неверный формат подписи',
+        'signature_mismatch'=>'Подпись не совпала','signature_timestamp_outside_window'=>'Время подписи вне допустимого окна',
+        'unrecognized_webhook_headers'=>'Запрос с признаками TikTok прошёл мимо обработчика вебхуков',
+        'dispatch_queued'=>'Лид поставлен в очередь отправки','duplicate_lead'=>'Лид уже есть в журнале',
+        'source_changed'=>'Настройки источника изменились во время обработки',
+        'advertiser_lead_read_ok'=>'Лид прочитан через кабинет','advertiser_lead_read_failed'=>'Чтение через кабинет завершилось ошибкой',
+        'library_lead_read_ok'=>'Лид прочитан через библиотеку','library_lead_read_failed'=>'Чтение через библиотеку завершилось ошибкой',
+        'ad_check_ok'=>'TikTok ответил на запрос объявления','ad_check_failed'=>'Ошибка запроса объявления',
+        'lead_read_review'=>'Лид требует проверки','lead_read_retry'=>'Запланирована повторная попытка чтения',
+        'authorization_review'=>'Доступ к источнику требует проверки','dispatch_queue_review'=>'Не удалось поставить лид в очередь'
+    ];
+    $keys=['lead_id'=>'Lead ID','advertiser_id'=>'Кабинет','page_id'=>'Form ID','library_id'=>'Библиотека',
+        'subscription_id'=>'Подписка','http'=>'HTTP','provider_code'=>'Код TikTok','webhook_request_id'=>'Request ID вебхука',
+        'api_request_id'=>'Request ID API','cf_ray'=>'Cloudflare Ray ID'];
+    echo '<details id="tiktok-delivery-trace"'.($lead!==''?' open':'').'><summary>Журнал доставки TikTok</summary>';
+    echo '<form method="get" action="#tiktok-delivery-trace"><input type="hidden" name="page" value="tiktok">';
+    input('delivery_lead','Найти по Lead ID',$lead);
+    echo '<button>Найти</button> <a class="button secondary" href="?page=tiktok#tiktok-delivery-trace">Очистить поиск</a></form>';
+    echo '<p class="muted">Последние 50 записей. Запросы, остановленные до Lead Bridge, здесь не видны.</p>';
+    echo '<div class="scroll"><table><thead><tr><th>Время</th><th>Этап</th><th>Результат</th><th>Идентификаторы</th></tr></thead><tbody>';
+    $found=false;
+    foreach($rows as $row){
+        $found=true;
+        $event=json_decode($row['data'],true,16,JSON_THROW_ON_ERROR);
+        $details=[];
+        foreach($keys as $key=>$label)if(isset($event[$key]))$details[]=h($label.' '.$event[$key]);
+        echo '<tr><td>'.h(displayDate($row['received'])).'</td><td>'.h($phases[$row['phase']]).'</td><td>'
+            .h($labels[$event['result']]??$event['result']).'</td><td>'.implode('<br>',$details).'</td></tr>';
+    }
+    if(!$found)echo '<tr><td colspan="4">Подходящих записей пока нет.</td></tr>';
+    echo '</tbody></table></div></details>';
 }
 function tiktokDeliveryCard(string $owner,array $config): void {
     $admin=isAdmin();
     $app=$config['app_id'];
     echo '<div class="card" id="tiktok-delivery"><h2>Проверка доставки TikTok</h2>';
+    tiktokDeliveryTraceCard();
     echo '<p>Здесь видны подписанные события и уведомления, совпавшие с тестовым лидом из TikTok API. Тестовые события не отправляются в рабочие связки.</p>';
     if($admin){
         echo '<p>Callback URL: <code>'.h(tiktokDeliveryUrl()).'</code></p>';

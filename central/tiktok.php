@@ -12,6 +12,19 @@ function tiktokScopes(mixed $value): ?array {
     return array_values(array_unique($scopes));
 }
 function tiktokJournal(string $url,?array $body,array $headers,array $response,mixed $data,string $outcome,int $started,array $context=[]): void {
+    if(isset($context['delivery_source'])){
+        $source=$context['delivery_source'];
+        $path=parse_url($url,PHP_URL_PATH);
+        $operation=$path==='/open_api/v1.3/ad/get/'?'ad_check':
+            (str_contains($url,'&library_id=')?'library_lead_read':'advertiser_lead_read');
+        $requestId=$data['request_id']??null;
+        if(in_array('Access-Token: '.$requestId,$headers,true))$requestId=null;
+        tiktokDeliveryTrace('api',$operation.($outcome==='Ответ получен'?'_ok':'_failed'),tiktokDeliverySourceIds($source),[
+            'http'=>$response['code']??null,'provider_code'=>$data['code']??null,
+            'api_request_id'=>$requestId,'webhook_request_id'=>$source['request_id']
+        ]);
+        return;
+    }
     $user=currentLocalUser();
     if(!$user)return;
     try{
@@ -441,6 +454,7 @@ function tiktokPage(): void {
     echo '<div class="card"><h2>Подключение TikTok</h2>';
     if(!$config){
         echo '<p>Администратор настраивает приложение в разделе «Настройки».</p></div>';
+        tiktokDeliveryTraceCard();
         return;
     }
     $grants=tiktokGrants($user['id'],$config);

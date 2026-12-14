@@ -383,7 +383,8 @@ rejects(fn()=>tiktokIntakeEnable($config,'b',$sourceId,$subscribe),'another buye
 tiktokIntakeEnable($config,'a',$sourceId,$subscribe);
 check($subscribeCalls===1&&tiktokIntakeSource($config,'a',$sourceId)['state']==='active','a confirmed subscription enables intake');
 check(tiktokIntakeHint('1234',$workingHint+['id'=>'42'])===null,'multiple generic IDs are ambiguous');
-check(tiktokIntakeHint('1234',$workingHint)===true&&tiktokIntakeHint('1234',$workingHint)===true
+check(tiktokIntakeHint('1234',$workingHint,'20261201163727F28FFD71AF3692E6E522',$outcome)===true&&$outcome==='received'
+    &&tiktokIntakeHint('1234',$workingHint,'',$outcome)===true&&$outcome==='duplicate_webhook'
     &&(int)sql('SELECT COUNT(*) FROM tiktok_inbox')->fetchColumn()===1,'webhook deduplicates hints before API reads');
 $readCalls=0;
 $workingRead=static function($url,$body,$headers)use($b,$sourceForm,$workingLead,&$readCalls){
@@ -399,6 +400,13 @@ tiktokIntakeTick($workingRead);
 $workingRow=sql('SELECT payload,state FROM leads WHERE external_id=?',[$workingLead])->fetch();
 check($readCalls===1&&$workingRow['state']==='queued'&&unseal($workingRow['payload'])['phone']==='+12025550123',
     'intake enqueues only authenticated form answers');
+$trace=sql('SELECT phase,data FROM tiktok_delivery_trace WHERE lead=? ORDER BY id',[$workingLead])->fetchAll();
+check(array_column($trace,'phase')===['api','worker'],'lead read and dispatch are traced');
+$apiTrace=json_decode($trace[0]['data'],true,16,JSON_THROW_ON_ERROR);
+check($apiTrace['http']===200&&$apiTrace['provider_code']===0
+    &&$apiTrace['webhook_request_id']==='20261201163727F28FFD71AF3692E6E522'
+    &&!str_contains($trace[0]['data'],'555-0123')&&!str_contains($trace[0]['data'],'token-two'),
+    'API trace links the webhook and records response status without contacts or token');
 check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$claim['lead_id']])===true,'existing Sheets-compatible ID can be received');
 tiktokIntakeTick($workingRead);
 check($readCalls===1&&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$claim['lead_id']])->fetchColumn()==='duplicate','existing owner lead is deduplicated across sources');

@@ -130,8 +130,10 @@ function tiktokIntakeContext(array $packet,int $depth=0): array {
     }
     return $context;
 }
-function tiktokIntakeHint(string $app,array $packet,string $logId=''): ?bool {
+function tiktokIntakeHint(string $app,array $packet,string $logId='',?string &$outcome=null): ?bool {
+    $outcome='app_mismatch';
     if(isset($packet['client_key'])&&(string)$packet['client_key']!==$app)return null;
+    $outcome='conflicting_identifiers';
     $context=[];
     foreach(tiktokIntakeContext($packet) as $key=>$values){
         $values=array_values(array_unique($values,SORT_STRING));
@@ -143,8 +145,9 @@ function tiktokIntakeHint(string $app,array $packet,string $logId=''): ?bool {
     $advertiser=$context['advertiser_id']??'';
     $subscription=$context['subscription_id']??'';
     $library=$context['library_id']??'';
+    $outcome='missing_identifiers';
     if($lead===''||($subscription===''&&$advertiser===''&&($library===''||$form==='')))return null;
-    if(($context['form_id']??$form)!==$form)return null;
+    if(($context['form_id']??$form)!==$form){$outcome='conflicting_identifiers';return null;}
     $conditions=['app=?',"state IN ('active','paused','registering')"];
     $args=[$app];
     foreach(['subscription'=>$subscription,'advertiser'=>$advertiser,'form'=>$form] as $field=>$value){
@@ -158,15 +161,19 @@ function tiktokIntakeHint(string $app,array $packet,string $logId=''): ?bool {
     $sources=sql('SELECT id,state FROM tiktok_sources WHERE '.implode(' AND ',$conditions).'
         AND route IN (SELECT e.id FROM entities e WHERE e.owner=tiktok_sources.owner AND e.kind=\'route\'
             AND e.id NOT IN (SELECT id FROM deleted_routes)) LIMIT 2',$args)->fetchAll();
-    if(count($sources)!==1)return null;
-    if($sources[0]['state']==='registering')return false;
+    if(!$sources){$outcome='source_not_found';return null;}
+    if(count($sources)!==1){$outcome='ambiguous_source';return null;}
+    if($sources[0]['state']==='registering'){$outcome='source_registering';return false;}
     $source=(int)$sources[0]['id'];
     $now=time();
     $logId=preg_match('/^[a-f0-9]{16,64}$/Di',$logId)?$logId:'';
     $insert=sql("INSERT OR IGNORE INTO tiktok_inbox(source,lead,received,next_at,request_id)
         SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM tiktok_inbox WHERE source=? AND state='pending')<2000",
         [$source,$lead,$now,$now,$logId,$source]);
-    return $insert->rowCount()>0||(bool)sql('SELECT 1 FROM tiktok_inbox WHERE source=? AND lead=?',[$source,$lead])->fetchColumn();
+    if($insert->rowCount()>0){$outcome=$sources[0]['state']==='paused'?'received_paused':'received';return true;}
+    $duplicate=(bool)sql('SELECT 1 FROM tiktok_inbox WHERE source=? AND lead=?',[$source,$lead])->fetchColumn();
+    $outcome=$duplicate?'duplicate_webhook':'queue_full';
+    return $duplicate;
 }
 function tiktokIntakeId(mixed $value): string {
     if(is_int($value))$value=(string)$value;
@@ -211,25 +218,26 @@ function tiktokIntakePayload(array $source,string $lead,array $data): array {
 function tiktokIntakeExistingLead(string $owner,string $lead): bool {
     return (bool)sql('SELECT 1 FROM leads l JOIN entities e ON e.id=l.route WHERE e.owner=? AND l.external_id=? LIMIT 1',[$owner,$lead])->fetchColumn();
 }
-function tiktokIntakeRead(array $source,string $lead,string $token,callable $http,array &$diagnostic): array {
+function tiktokIntakeRead(array $source,string $lead,string $token,callable $http,array &$diagnostic,bool $trace=false): array {
+    $context=$trace?['delivery_source'=>$source]:[];
     $params=['lead_source'=>'INSTANT_FORM','page_id'=>$source['form'],'lead_id'=>$lead];
     $headers=['Access-Token: '.$token];
     $query=http_build_query($params+['advertiser_id'=>$source['advertiser']]);
     try {
-        $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic);
+        $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic,$context);
         return tiktokIntakePayload($source,$lead,$data);
     }catch(InvalidArgumentException $e){
         if($source['library']===''||!in_array($diagnostic['code']??null,[40001,40002],true))throw $e;
     }
     $diagnostic=[];
     $query=http_build_query($params+['library_id'=>$source['library']]);
-    $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic);
+    $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic,$context);
     $payload=tiktokIntakePayload($source,$lead,$data);
     if(tiktokIntakeId($data['meta_data']['advertiser_id']??null)===''){
         // A library may cover multiple advertisers. Validate the returned ad in the selected cabinet.
         if($payload['ad_id']==='')throw new InvalidArgumentException('TikTok не вернул ID объявления для проверки кабинета общей формы.');
         $query=http_build_query(['advertiser_id'=>$source['advertiser'],'filtering'=>json_encode(['ad_ids'=>[$payload['ad_id']]],JSON_THROW_ON_ERROR)]);
-        $ads=tiktokCall(TIKTOK_API.'/v1.3/ad/get/?'.$query,null,$headers,$http,$diagnostic);
+        $ads=tiktokCall(TIKTOK_API.'/v1.3/ad/get/?'.$query,null,$headers,$http,$diagnostic,$context);
         $list=$ads['list']??null;
         if(!is_array($list))throw new InvalidArgumentException('TikTok не вернул список объявлений.');
         $matched=array_filter($list,static fn($ad)=>tiktokIntakeId($ad['ad_id']??null)===$payload['ad_id']);
@@ -244,22 +252,30 @@ function tiktokIntakeTick(?callable $http=null): void {
     $config=tiktokConfig();
     if(!isset($config['app_id']))return;
     tiktokIntakeSchema();
-    $source=sql("SELECT s.*,i.lead,i.attempts FROM tiktok_inbox i JOIN tiktok_sources s ON s.id=i.source
+    $source=sql("SELECT s.*,i.lead,i.attempts,i.request_id FROM tiktok_inbox i JOIN tiktok_sources s ON s.id=i.source
         JOIN entities e ON e.id=s.route AND e.owner=s.owner JOIN users u ON u.id=s.owner AND u.active=1
         WHERE s.app=? AND s.state='active' AND i.state='pending' AND i.next_at<=?
             AND s.route NOT IN (SELECT id FROM deleted_routes)
         ORDER BY i.next_at,i.received,s.id LIMIT 1",[$config['app_id'],time()])->fetch();
     if(!$source)return;
     $diagnostic=[];
+    $trace=static function(string $result)use($source): void {
+        tiktokDeliveryTrace('worker',$result,tiktokDeliverySourceIds($source),['webhook_request_id'=>$source['request_id']]);
+    };
+    $stage='authorization';
     try {
         if(tiktokIntakeExistingLead($source['owner'],$source['lead'])){
             tiktokIntakeFinish($source,'duplicate','Лид уже принят мостом.');
+            $trace('duplicate_lead');
             return;
         }
         bridgeBackground($source['owner']);
         tiktokIntakeRoute($source['owner'],$source['route']);
         $token=tiktokGrantToken(tiktokGrants($source['owner'],$config),$source['advertiser']);
-        $payload=tiktokIntakeRead($source,$source['lead'],$token,$http??static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,4),$diagnostic);
+        $stage='lead_read';
+        $payload=tiktokIntakeRead($source,$source['lead'],$token,$http??static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,4),$diagnostic,true);
+        $stage='dispatch_queue';
+        $result='source_changed';
         db()->exec('BEGIN IMMEDIATE');
         try {
             $current=tiktokIntakeSource($config,$source['owner'],(int)$source['id']);
@@ -269,10 +285,12 @@ function tiktokIntakeTick(?callable $http=null): void {
                 $route=tiktokIntakeRoute($source['owner'],$source['route']);
                 $duplicate=tiktokIntakeExistingLead($source['owner'],$source['lead']);
                 if(!$duplicate)enqueueUnlocked($source['route'],$route,$payload);
+                $result=$duplicate?'duplicate_lead':'dispatch_queued';
                 tiktokIntakeFinish($source,$duplicate?'duplicate':'queued',$duplicate?'Лид уже принят мостом.':'Лид передан в рабочую очередь.');
             }
             db()->exec('COMMIT');
         }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
+        $trace($result);
     }catch(InvalidArgumentException|JsonException|BackgroundDenied $e){
         $httpCode=$diagnostic['http']??null;
         $code=$diagnostic['code']??null;
@@ -285,7 +303,14 @@ function tiktokIntakeTick(?callable $http=null): void {
             sql('UPDATE tiktok_inbox SET next_at=?,attempts=?,message=? WHERE source=? AND lead=?',[
                 time()+30*$attempt,$attempt,$message,$source['id'],$source['lead']
             ]);
-        }else tiktokIntakeFinish($source,'review',$message);
+            $trace($stage.'_retry');
+        }else{
+            tiktokIntakeFinish($source,'review',$message);
+            $trace($stage.'_review');
+        }
+    }catch(Throwable $e){
+        $trace($stage.'_error');
+        throw $e;
     }
 }
 function tiktokIntakeWorkerTick(): void {

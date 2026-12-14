@@ -57,6 +57,24 @@ try:
  admin=Client();a=Client();b=Client()
  assert_ok('Аккаунты' in admin.login('admin','admin-test-password-123')[1],'admin migrated login')
  assert_ok('Вход в панель' not in a.login('buyer-a','buyer-password-123')[1],'buyer login')
+ with sqlite3.connect(work/'bridge.sqlite') as sheets:
+  for key,owner,route,active in [('broken','buyer_a','route_a',1),('paused','buyer_a','route_a',0),
+                                  ('foreign','buyer_b','route_b',1),('wrong_owner','buyer_a','route_b',1)]:
+   sheets.execute('INSERT INTO sheet_sources(id,owner,spreadsheet,sheet,route,data,active,error) VALUES(?,?,?,?,?,?,?,?)',
+                  (key,owner,key,'1',route,'unused',active,'PRIVATE_GOOGLE_ERROR'))
+ status,body=a.req('?google=sync_status')
+ assert_ok(status==200 and json.loads(body)=={'affected':1},'Google sync status counts only active sources with matching ownership')
+ assert_ok(Client().req('?google=sync_status')[0]==401,'Google sync status requires authentication')
+ assert_ok(json.loads(admin.req('?google=sync_status')[1])=={'affected':0},'Google warning represents the signed-in owner')
+ marker='id="google-sync-alert" class="error google-sync-alert"'
+ panel=a.req()[1]
+ assert_ok(marker+'>' in panel and 'PRIVATE_GOOGLE_ERROR' not in panel,'Google error visible in panel with no diagnostic leakage')
+ with sqlite3.connect(work/'bridge.sqlite') as sheets:
+  sheets.execute("UPDATE sheet_sources SET error='' WHERE id='broken'")
+ assert_ok(json.loads(a.req('?google=sync_status')[1])=={'affected':0} and marker+' hidden>' in a.req()[1],
+           'successful sync clears warning while paused and unrelated errors remain')
+ with sqlite3.connect(work/'bridge.sqlite') as sheets:
+  sheets.execute('DELETE FROM sheet_sources')
  b.login('buyer-b','buyer-password-123')
  # Persistent session cookie and private storage survive inactivity and server restart.
  assert_ok(any('Max-Age=2592000' in v and 'secure' in v.lower() and 'httponly' in v.lower() and 'SameSite=Strict' in v for v in a.cookies),'persistent secure cookie has 30-day lifetime')

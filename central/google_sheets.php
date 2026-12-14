@@ -9,6 +9,48 @@ function googleSchema(): void {
       CREATE TABLE IF NOT EXISTS sheet_sources (id TEXT PRIMARY KEY,owner TEXT NOT NULL,spreadsheet TEXT NOT NULL,sheet TEXT NOT NULL,route TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,checked TEXT NOT NULL DEFAULT "",error TEXT NOT NULL DEFAULT "",UNIQUE(spreadsheet,sheet));
       CREATE TABLE IF NOT EXISTS sheet_creations (owner TEXT NOT NULL,route TEXT NOT NULL,phase TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(owner,route));');
 }
+function googleSyncIssueCount(string $owner): int {
+    googleSchema();
+    return (int)sql("SELECT count(*) FROM sheet_sources s JOIN entities e ON e.id=s.route AND e.owner=s.owner
+        WHERE s.owner=? AND e.kind='route' AND s.active=1 AND s.error<>''
+            AND s.route NOT IN (SELECT id FROM deleted_routes)",[$owner])->fetchColumn();
+}
+function googleSyncAlert(string $owner): void {
+    $hasIssue=googleSyncIssueCount($owner)>0;
+    ?>
+    <div id="google-sync-alert" class="error google-sync-alert"<?=$hasIssue?'':' hidden'?>>
+        <div><strong>Ошибка синхронизации Google Sheets</strong>
+        <p>Откройте «Подключение» и проверьте ошибки таблиц. Если Google отозвал доступ, переподключите свой Google-аккаунт.</p></div>
+        <a class="button secondary" href="?page=setup">Проверить подключение Google</a>
+    </div>
+    <div id="google-sync-status" class="sr-only" role="status"></div>
+    <script nonce="<?=h($GLOBALS['bridge_nonce'])?>">
+    (() => {
+        const banner = document.getElementById('google-sync-alert');
+        const status = document.getElementById('google-sync-status');
+        let checking = false;
+        async function check() {
+            if (document.hidden || checking) return;
+            checking = true;
+            try {
+                const response = await fetch('?google=sync_status', {signal: AbortSignal.timeout(8000)});
+                if (!response.ok) return;
+                const {affected} = await response.json();
+                if (!Number.isInteger(affected) || affected < 0 || banner.hidden === (affected === 0)) return;
+                banner.hidden = affected === 0;
+                status.textContent = banner.hidden ? 'Синхронизация Google Sheets восстановлена.' : 'Обнаружена ошибка синхронизации Google Sheets.';
+            } catch {
+                // Keep the last confirmed state while the panel is unreachable.
+            } finally {
+                checking = false;
+            }
+        }
+        setInterval(check, 30000);
+        document.addEventListener('visibilitychange', check);
+    })();
+    </script>
+    <?php
+}
 function googleConfig(): array {return setting('google_config')?unseal(setting('google_config')):[];}
 function googleReady(): bool {$c=googleConfig();return !empty($c['client_id'])&&!empty($c['client_secret'])&&!empty($c['picker_key'])&&!empty($c['project']);}
 function googleCallbackUrl(): string {return rtrim(setting('base_url'),'/').'/?google=callback';}
@@ -425,7 +467,7 @@ function googleWorkerTick(): void {
 }
 function googlePickerCsp(): string {
     // Google scripts/frames are permitted only on the setup page; other pages retain the original CSP.
-    return "Content-Security-Policy: default-src 'none'; script-src 'nonce-".$GLOBALS['bridge_nonce']."' https://apis.google.com https://www.gstatic.com; style-src 'unsafe-inline'; img-src data: https://*.googleusercontent.com https://www.gstatic.com; connect-src https://*.googleapis.com https://apis.google.com https://accounts.google.com; frame-src https://docs.google.com https://drive.google.com https://accounts.google.com; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'";
+    return "Content-Security-Policy: default-src 'none'; script-src 'nonce-".$GLOBALS['bridge_nonce']."' https://apis.google.com https://www.gstatic.com; style-src 'unsafe-inline'; img-src data: https://*.googleusercontent.com https://www.gstatic.com; connect-src 'self' https://*.googleapis.com https://apis.google.com https://accounts.google.com; frame-src https://docs.google.com https://drive.google.com https://accounts.google.com; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'";
 }
 function googleMutation(string $op): bool {
     if(!str_starts_with($op,'google_'))return false;$u=requireUser();googleSchema();
@@ -519,7 +561,7 @@ function googlePickerScript(): void {
     echo '<script nonce="'.h($GLOBALS['bridge_nonce']).'">(function(){const c='.$config.';const b=document.getElementById("google-picker"),s=document.getElementById("google-picker-status");b.addEventListener("click",function(){s.textContent="Открываем выбор таблицы…";b.disabled=true;let script=document.getElementById("google-api-loader");function open(){gapi.load("picker",{callback:function(){b.disabled=false;s.textContent="";const view=new google.picker.DocsView(google.picker.ViewId.SPREADSHEETS);new google.picker.PickerBuilder().addView(view).setOAuthToken(c.token).setDeveloperKey(c.key).setAppId(c.project).setOrigin(location.origin).setCallback(function(data){if(data.action===google.picker.Action.PICKED){document.getElementById("google-book-id").value=data.docs[0].id;document.getElementById("google-inspect").requestSubmit();}}).build().setVisible(true);},onerror:fail,timeout:15000,ontimeout:fail});}function fail(){b.disabled=false;s.textContent="Не удалось открыть Google. Обновите страницу или подключите Google заново.";}if(window.gapi){open();return;}script=document.createElement("script");script.id="google-api-loader";script.src="https://apis.google.com/js/api.js";script.onload=open;script.onerror=fail;document.head.appendChild(script);});})();</script>';
 }
 function googleManual(): void {
-    echo '<h3>Переподключение Google и HTTP 403</h3><p>«Переподключить мой Google» в связке, подключении или личных настройках открывает повторный вход в личный Google-аккаунт баера. Если автоматический переход не сработал, нажмите «Продолжить в Google». После переподключения из связки вы вернётесь в неё; создание таблицы и отправка заявок автоматически не повторяются. HTTP 403 — отказ Google, а не обязательно истёкший вход. Следуйте указанной причине: недостаточное разрешение требует повторного согласия баера; выключенный Google Sheets API нужно включить администратору в Google Cloud → APIs & Services → Library. Лимиты, место в Drive и политики Workspace требуют отдельного исправления.</p>';
+    echo '<h3>Переподключение Google и HTTP 403</h3><p>Если включённая таблица возвращает ошибку, сверху в панели появляется предупреждение. При восстановлении предупреждение исчезает после успешной синхронизации.</p><p>«Переподключить мой Google» в связке, подключении или личных настройках открывает повторный вход в личный Google-аккаунт баера. Если автоматический переход не сработал, нажмите «Продолжить в Google». После переподключения из связки вы вернётесь в неё; создание таблицы и отправка заявок автоматически не повторяются. HTTP 403 — отказ Google, а не обязательно истёкший вход. Следуйте указанной причине: недостаточное разрешение требует повторного согласия баера; выключенный Google Sheets API нужно включить администратору в Google Cloud → APIs & Services → Library. Лимиты, место в Drive и политики Workspace требуют отдельного исправления.</p>';
     echo '<h3>Создание и замена таблицы</h3><p>Если удалили файл в Google Drive, в карточке связки раскройте «Отвязать таблицу», подтвердите действие, затем создайте новую таблицу. Чтобы вернуть прежний лист, нажмите «Подключить существующую таблицу», выберите тот же файл, лист и связку. Выберите её в TikTok и запустите отправку. История лидов останется в журнале.</p><p>Откройте сохранённую связку и нажмите «Создать Google-таблицу». Таблица появится в подключённом Google-аккаунте владельца и получит название связки. Шапка и служебные колонки создаются автоматически, ID и телефон в новой пустой таблице подготовлены как текст. Form ID не требуется. Привязка к связке сохранится, отправка останется на паузе. Откройте таблицу по ссылке, подключите её лист «Лиды» в TikTok Lead export и Signal postback, затем в карточке связки нажмите «Добавил таблицу в ТТ — запустить». Сервер начнёт читать строки без Apps Script и отдельного триггера. Уже поступивший тестовый лид также обрабатывается и может уйти в ПП. В карточке видны пауза, время последней проверки и ошибка; первый проход обычно начинается в течение минуты. Повторное нажатие не создаёт новую копию. При неподтверждённом создании сначала проверьте Google Drive и подключите найденную таблицу как существующую.</p><h3>Автоматическое подключение таблицы</h3><p>В «Подключение» нажмите «Подключить Google», затем «Выбрать таблицу». Выберите лист и свою связку. По умолчанию обрабатываются только новые заявки; старые строки можно включить явно. Подготовка не отправляет лиды. Отключите старый триггер Apps Script и включите отправку в Lead Bridge. Код, JSON и минутный триггер больше не нужны. Для каждого нового или скопированного листа требуется отдельное подключение; переименование сохраняет привязку. Для другой связки создавайте новый лист.</p><p>Form ID необязателен: повреждённое значение исключается с предупреждением, заявка продолжает обработку. Lead ID и остальные ID должны быть точными строками. Утерянные цифры не восстанавливаются. Исходные значения и форматы мост не меняет. Ошибочные строки получают REVIEW; после исправления задайте RETRY. SENT означает приём ПП; CRM-статус приходит отдельно. При большой таблице проверка всех строк занимает несколько проходов.</p><p>В TikTok отдельно выберите эту таблицу и лист для Lead export, сопоставьте поля. Для Signal postback сопоставьте исходный TikTok Lead ID и TikTok Lead Status. Подключение Google к мосту не настраивает TikTok.</p>';
     if(isAdmin())echo '<h3>Настройка Google для администратора</h3><p>В Google Cloud создайте проект, включите Google Sheets API, Google Drive API и Google Picker API. Настройте OAuth consent screen, разрешение https://www.googleapis.com/auth/drive.file и OAuth client типа Web application. Redirect URI: <code>'.h(googleCallbackUrl()).'</code>. Добавьте origin панели в Authorized JavaScript origins. Создайте API key для Picker, разрешите в API restrictions Google Picker API и Google Drive API, а в Websites — https://bridge.naturalsolution.help/* и https://docs.google.com/*. Все реквизиты должны относиться к одному проекту. В «Настройки → Google Sheets» сохраните Client ID, Client secret, API key и числовой номер проекта. Секрет шифруется на сервере и не показывается в браузере. Для постоянной работы внешнего приложения переведите consent screen в Production; в Testing refresh token для этого разрешения обычно истекает через 7 дней. При необходимости пройдите проверку Google. Google-аккаунт должен иметь право редактировать выбранную таблицу.</p>';
 }

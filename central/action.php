@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.4';
+const BRIDGE_VERSION = '1.20.5';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -647,6 +647,10 @@ function panel(): void {
             if(!$auth)throw new InvalidArgumentException('Войдите в панель');mutate();$notice='Сохранено';
         }catch(OpsLoginRequired $e){unset($_SESSION['uid'],$_SESSION['ops']);redirect('?opsvault=login&reauth=1');}catch(OpsDenied $e){http_response_code(403);$error=$e->getMessage();$auth=false;}catch(OpsUnavailable $e){http_response_code(503);$error='OpsVault временно недоступен. Действие не выполнено.';$auth=false;}catch(InvalidArgumentException $e){$error=$e->getMessage();}catch(Throwable $e){$error='Не удалось выполнить действие';error_log('Bridge panel: '.get_class($e));}
     }
+    if(($_GET['google']??'')==='sync_status'&&$_SERVER['REQUEST_METHOD']==='GET'){
+        if(!$auth)jsonReply(['status'=>'unavailable'],http_response_code()>=400?http_response_code():401);
+        jsonReply(['affected'=>googleSyncIssueCount(requireUser()['id'])]);
+    }
     if(($_GET['google']??'')==='finish'){
         if($auth){
             try{$target=googleFinish();$_SESSION['google_connected_notice']=true;redirect($target);}
@@ -700,6 +704,7 @@ function panel(): void {
     .help-modes{display:flex;gap:12px;border:0;padding:0;margin:0 0 16px}.help-modes label{display:flex;align-items:center;gap:7px;padding:8px 14px;border:1px solid #cdd7e3;border-radius:20px;margin:0;cursor:pointer}.help-modes label:has(input:checked){background:#e8efff;border-color:#7598f2}.help-modes input{width:auto;margin:0}
     [hidden]{display:none!important}#apps-script{min-height:260px}*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#15223a;font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}a{color:#285ddd;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:228px;background:#13243c;color:#fff;padding:30px 22px}.brand{font-size:23px;font-weight:750;letter-spacing:-.7px}.brand span{color:#70d8c5}.sub{color:#9eb0c8;font-size:12px;margin:3px 0 34px}nav a{display:block;padding:11px 14px;border-radius:9px;color:#bdc9d9;margin:5px 0}nav a.active{background:#254363;color:#fff}main{margin-left:228px;padding:36px 44px;max-width:1500px}h1{font-size:30px;letter-spacing:-.8px;margin:0 0 5px}h2{font-size:19px;margin:0 0 18px}.muted{color:#718096}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat strong{display:block;font-size:32px;margin:8px 0}.stat{margin-bottom:24px}label{display:block;font-size:13px;font-weight:600;margin-bottom:16px}input,select,textarea{display:block;width:100%;font:inherit;color:#15223a;border:1px solid #cdd7e3;border-radius:8px;padding:11px 12px;margin-top:7px;background:white}input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}button,.button{display:inline-block;border:0;border-radius:8px;background:#265edb;color:white;padding:11px 17px;font:600 14px system-ui;cursor:pointer}.secondary{background:#edf2fa;color:#28518b}.danger{background:#f9e4e4;color:#ab3838}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:14px 10px;border-bottom:1px solid #edf0f5;vertical-align:top}th{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#6d7e95}.badge{display:inline-block;border-radius:20px;background:#edf2f9;color:#5d6c83;padding:4px 10px;font-size:12px}.good{background:#e1f5ed;color:#147454}.warn{background:#fff1d6;color:#946418}.error{background:#ffe9e8;color:#a73333;padding:14px;border-radius:8px;margin-bottom:20px}.success{background:#e1f5ed;padding:14px;border-radius:8px;margin-bottom:20px}code,pre{font:12px/1.6 ui-monospace,Consolas,monospace}pre{white-space:pre-wrap;word-break:break-word;background:#f3f6fa;padding:16px;border-radius:8px}.scroll{overflow:auto}.login{max-width:440px;margin:12vh auto;padding:0}.login h1{margin-bottom:22px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.actions form{margin:0}details{margin:12px 0}summary{cursor:pointer;color:#285ddd}.foot{font-size:12px;color:#8795a9;margin-top:30px}@media(max-width:900px){aside{position:static;width:auto;padding:18px}nav{display:flex;flex-wrap:wrap}.sub{margin:0}nav a{padding:6px 9px}main{margin:0;padding:20px}.stats,.grid{grid-template-columns:1fr 1fr}}@media(max-width:560px){.stats,.grid{grid-template-columns:1fr}.top{display:block}.card{padding:17px}}
 
+    .google-sync-alert{display:flex;align-items:center;justify-content:space-between;gap:20px}.google-sync-alert p{margin:3px 0 0}.google-sync-alert .button{flex-shrink:0}
     .bc-accounts{border:0;padding:0;min-width:0;margin:0 0 16px}.bc-account-list{max-height:18rem;overflow:auto}.bc-account-list label{margin:0;padding:5px 0}.bc-directory li{margin:5px 0}.bc-manual form{margin-top:12px}
     .intake-batch-fields{border:0;padding:0;min-width:0;margin:0 0 16px}
     .intake-batch-fields legend{font-weight:600;margin-bottom:8px}
@@ -744,6 +749,7 @@ function panel(): void {
     <aside><div class="brand">Lead <span>Bridge</span></div><div class="sub">INSTANT FORMS · CONTROL PANEL</div><nav><?php foreach($titles as $k=>$v)echo '<a class="'.($page===$k?'active':'').'" href="?page='.$k.'">'.h($v).'</a>';?></nav><div class="foot">v<?=BRIDGE_VERSION?><br>Время — <?=h(userTimezone())?></div></aside>
     <main><div class="top"><div><h1><?=h($titles[$page])?></h1><div class="muted"><?=h(currentUser()['name'])?> · <?=isAdmin()?'Администратор':'Баер'?></div></div><form method="post"><?=csrf()?><input type="hidden" name="op" value="logout"><button class="secondary">Выйти</button></form></div>
     <?php if($error)echo '<div class="error">'.h($error).'</div>';if($notice)echo '<div class="success">'.h($notice).'</div>';
+    googleSyncAlert(requireUser()['id']);
     if($page==='overview'){
         overviewPanel();
     }elseif(in_array($page,['tracker','partner','route'],true)){
@@ -897,10 +903,7 @@ function main(): void {
         }elseif($cmd==='migrate'){migrateAccounts();migrateBuyerLogins();echo "Accounts ready\n";}elseif($cmd==='worker'){worker(in_array('--once',$argv,true));}else{fwrite(STDERR,"Commands: init, worker [--once]\n");exit(1);}return;
     }
     $GLOBALS['bridge_nonce']=base64_encode(random_bytes(18));
-    header('Cache-Control: no-store, private');header('X-Content-Type-Options: nosniff');header('Referrer-Policy: no-referrer');header("Content-Security-Policy: default-src 'none'; script-src 'nonce-{$GLOBALS['bridge_nonce']}'; style-src 'unsafe-inline'; img-src data:; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'");header('X-Frame-Options: DENY');
-    if(($_GET['page']??'')==='tiktok'){
-        header("Content-Security-Policy: default-src 'none'; script-src 'nonce-{$GLOBALS['bridge_nonce']}'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'");
-    }
+    header('Cache-Control: no-store, private');header('X-Content-Type-Options: nosniff');header('Referrer-Policy: no-referrer');header("Content-Security-Policy: default-src 'none'; script-src 'nonce-{$GLOBALS['bridge_nonce']}'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'");header('X-Frame-Options: DENY');
     if(($_GET['page']??'')==='setup'){
         // Website-restricted Picker keys require a Referer. Send the origin only:
         // never expose query parameters, OAuth codes or a page path to Google.

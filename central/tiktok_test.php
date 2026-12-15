@@ -532,13 +532,24 @@ $batchHttp=static function($url,$body)use($batchForm,$batchLibraries,&$batchCall
     if($detail['library_id']===reset($batchLibraries))return reply(['subscription_id'=>'992']);
     return ['code'=>200,'error'=>'','body'=>'{"code":0,"data":{}}'];
 };
+$batchRoutes=array_combine($batchAdvertisers,['route-first','shared-second']);
+$beforeBatchLeads=sql('SELECT count(*) FROM leads')->fetchColumn();
+$beforeBatchInbox=sql('SELECT count(*) FROM tiktok_inbox')->fetchColumn();
+$beforeBatchBindings=tiktokBindings('a',$config['app_id']);
 foreach($batchLibraries as $advertiser=>$library){
-    $prepared=tiktokIntakeBatchStep($config,'a',$batchGrants,$advertiser,$batchForm,'route-first','prepare',$batchHttp);
+    $routeId=$batchRoutes[$advertiser];
+    $prepared=tiktokIntakeBatchStep($config,'a',$batchGrants,$advertiser,$batchForm,$routeId,'prepare',$batchHttp);
     check($prepared['state']==='prepared','batch prepares a cabinet without enabling delivery');
-    check(sql('SELECT library FROM tiktok_sources WHERE advertiser=? AND form=?',[$advertiser,$batchForm])->fetchColumn()===$library,
-        'batch stores the library matched by TikTok advertiser ID');
+    check($prepared['routing']===['route'=>entity($routeId,'route')['name'],'repeat'=>'duplicate'],
+        'one preparation checks the actual cabinet route and recognizes a repeated synthetic Lead ID');
+    check(sql('SELECT library,route FROM tiktok_sources WHERE advertiser=? AND form=?',[$advertiser,$batchForm])->fetch()
+        ===['library'=>$library,'route'=>$routeId], 'batch stores the matched library and the cabinet-specific route');
 }
 check(count($batchCalls)===4,'preparation only discovers libraries and reads fields');
+check(sql('SELECT count(*) FROM leads')->fetchColumn()===$beforeBatchLeads
+    &&sql('SELECT count(*) FROM tiktok_inbox')->fetchColumn()===$beforeBatchInbox
+    &&tiktokBindings('a',$config['app_id'])===$beforeBatchBindings,
+    'automatic routing check does not create leads, inbox entries, or saved simulation bindings');
 $unexpected=static function(){throw new RuntimeException('Unexpected TikTok request');};
 check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'route-first','prepare',$unexpected)['state']==='prepared',
     'repeat preparation reuses existing state without a provider request');
@@ -554,9 +565,9 @@ check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batch
     'batch enables only after confirmed subscription');
 check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[0],$batchForm,'route-first','enable',$unexpected)['state']==='active',
     'active subscription is not issued again');
-check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'route-first','enable',$batchHttp)['state']==='registering',
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'shared-second','enable',$batchHttp)['state']==='registering',
     'unconfirmed subscription requires review');
-check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'route-first','enable',$unexpected)['state']==='registering',
+check(tiktokIntakeBatchStep($config,'a',$batchGrants,$batchAdvertisers[1],$batchForm,'shared-second','enable',$unexpected)['state']==='registering',
     'unconfirmed subscription is not issued again');
 $nextForm='9223372036854775999';
 check(tiktokIntakeBatchLibrary($config,'a',$batchGrants,$batchAdvertisers[0],$nextForm,$unexpected)

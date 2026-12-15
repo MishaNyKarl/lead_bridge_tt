@@ -25,14 +25,15 @@ ob_start();buyerManual();$guide=ob_get_clean();
 [$sheetsGuide,$apiGuide]=explode('<section id="help-api" hidden>',$guide,2);
 test(str_contains($sheetsGuide,'id="help-sheets"')&&str_contains($sheetsGuide,'Google Sheets'),'Sheets guidance remains available in buyer help');
 test(str_contains($apiGuide,'View details → Link accounts → Advertiser accounts')
-    &&str_contains($apiGuide,'Form ID остаётся общим')&&str_contains($apiGuide,'Пилот общей формы')
-    &&str_contains($apiGuide,'Включить приём и отправку'),'API help covers form sharing, pilot and explicit activation');
+    &&str_contains($apiGuide,'Проверить и подготовить')&&str_contains($apiGuide,'повтора Lead ID')
+    &&str_contains($apiGuide,'Включить приём для готовых кабинетов')&&str_contains($apiGuide,'Проверьте первый реальный лид')
+    &&!str_contains($apiGuide,'создать тестовый лид'),'API help covers the batch check and separate activation with a real lead');
 
 $_SESSION['csrf']='batch-test-token';
 $GLOBALS['bridge_nonce']='batch-test-nonce';
 $_GET=['form_id'=>'9223372036854775808'];
 ob_start();
-tiktokIntakeBatchCard(['9223372036854775809'=>'Север','9223372036854775810'=>'Юг'],['route'=>'Тестовая связка'],'route',[
+tiktokIntakeBatchCard(['9223372036854775809'=>'Север','9223372036854775810'=>'Юг'],['route'=>'Тестовая связка','override'=>'Другая связка'],'route',[
     'manual-fixture'=>['name'=>'Северный БЦ','manual'=>true,'accounts'=>['9223372036854775809'=>'','9223372036854775811'=>'']]
 ],'manual-fixture');
 $batchHtml=ob_get_clean();
@@ -44,3 +45,7 @@ preg_match('/data-batch-centers="([^"]+)"/',$batchHtml,$batchData);
 test(json_decode(html_entity_decode($batchData[1]),true,512,JSON_THROW_ON_ERROR)
     ===['manual-fixture'=>['9223372036854775809']],
     'bulk center membership includes only available cabinet IDs as strings');
+
+test(str_contains($batchHtml,'data-batch-route aria-label="Связка для Север"')
+    &&str_contains($batchHtml,'value="override">Другая связка'),
+    'selected cabinet can choose a route override using only the buyer route options');

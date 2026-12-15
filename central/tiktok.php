@@ -481,7 +481,8 @@ function tiktokPage(): void {
     $labels=[];
     foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
     natcasesort($labels);
-    tiktokBcCard($centers,$selectedBc,$labels);
+    $selectedForms=$selectedBc===''?[]:tiktokBcForms($user['id'],$config['app_id'],$centers[$selectedBc]['accounts']);
+    tiktokBcCard($centers,$selectedBc,$labels,$selectedForms);
     $directory=$labels;
     if($selectedBc!=='')$labels=array_intersect_key($labels,$centers[$selectedBc]['accounts']);
     $requested=$_GET['advertiser']??null;

@@ -472,6 +472,22 @@ foreach($sharedCases as $cabinet=>$case){
     check(tiktokIntakeHint('1234',['notification'=>['page_id'=>$sharedForm,'advertiser_id'=>$cabinet,
         'library_id'=>$case['library'],'id'=>$case['lead']]])===true,'shared-form notification matches its own source');
 }
+$bcForms=tiktokBcForms('a','1234',[$b=>'Cabinet A',$c=>'Cabinet B']);
+$byForm=array_column($bcForms,null,'id');
+check($byForm[$sharedForm]['accounts']===2&&count($byForm[$sharedForm]['routes'])===2,
+    'shared form appears once across authorized cabinets with both routes');
+$onlyOne=array_column(tiktokBcForms('a','1234',[$b=>'Cabinet A']),null,'id');
+check($onlyOne[$sharedForm]['accounts']===1&&tiktokBcForms('b','1234',[$b=>'Cabinet A'])===[]
+    &&tiktokBcForms('a','old-app',[$b=>'Cabinet A'])===[],
+    'form directory is scoped to the selected cabinets, buyer and current app');
+sql("UPDATE tiktok_sources SET state='paused' WHERE app='1234' AND advertiser=? AND form=?",[$b,$sharedForm]);
+$withoutPaused=array_column(tiktokBcForms('a','1234',[$b=>'Cabinet A',$c=>'Cabinet B']),null,'id');
+check($withoutPaused[$sharedForm]['accounts']===1,'paused subscription is not shown as receiving');
+sql("UPDATE tiktok_sources SET state='active' WHERE app='1234' AND advertiser=? AND form=?",[$b,$sharedForm]);
+ob_start();tiktokBcFormsCard([$byForm[$sharedForm]]);$bcMarkup=ob_get_clean();
+check(substr_count($bcMarkup,'data-copy="bc-form-'.$sharedForm.'"')===1
+    &&str_contains($bcMarkup,'<code id="bc-form-'.$sharedForm.'">'.$sharedForm.'</code>'),
+    'autofill copy control targets only the exact Form ID string');
 $sharedFixtureRead=static function($url,$body,$headers)use($sharedForm,$sharedCases){
     parse_str(parse_url($url,PHP_URL_QUERY),$query);
     $case=$sharedCases[$query['advertiser_id']];

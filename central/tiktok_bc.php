@@ -200,7 +200,45 @@ function tiktokBcOptions(array $centers): array {
     return $options;
 }
 
-function tiktokBcCard(array $centers,string $selected,array $accounts): void {
+function tiktokBcForms(string $owner,string $app,array $accounts): array {
+    if(!$accounts)return [];
+    tiktokIntakeSchema();
+    $sources=sql("SELECT s.form,s.advertiser,s.route,e.data FROM tiktok_sources s
+        JOIN entities e ON e.id=s.route AND e.owner=s.owner AND e.kind='route'
+        WHERE s.owner=? AND s.app=? AND s.state='active' AND s.subscription<>''
+            AND NOT EXISTS (SELECT 1 FROM deleted_routes WHERE id=s.route)
+        ORDER BY s.started DESC,s.id DESC",[$owner,$app]);
+    $forms=[];$routes=[];
+    foreach($sources as $source){
+        if(!isset($accounts[$source['advertiser']])||!tiktokId($source['form']))continue;
+        $route=$source['route'];
+        $routes[$route]??=unseal($source['data']);
+        if(empty($routes[$route]['active']))continue;
+        $id=$source['form'];
+        $forms[$id]??=['id'=>$id,'accounts'=>0,'routes'=>[]];
+        $forms[$id]['accounts']++;
+        $forms[$id]['routes'][$route]=$routes[$route]['name'];
+    }
+    return array_values($forms);
+}
+
+function tiktokBcFormsCard(array $forms): void {
+    echo '<h3>Формы с включённым приёмом</h3>';
+    if(!$forms){
+        echo '<p class="muted">В этом БЦ пока нет форм с включённым приёмом через TikTok API.</p>';
+        return;
+    }
+    echo '<div class="scroll"><table><thead><tr><th>Form ID</th><th>Связки</th><th>Кабинетов с приёмом</th><th>Для автозалива</th></tr></thead><tbody>';
+    foreach($forms as $form){
+        $id=h($form['id']);
+        $routes=implode('<br>',array_map('h',$form['routes']));
+        echo '<tr><td><code id="bc-form-'.$id.'">'.$id.'</code></td><td>'.$routes.'</td><td>'.h($form['accounts']).'</td>'
+            .'<td><button class="secondary" type="button" data-copy="bc-form-'.$id.'">Скопировать Form ID</button></td></tr>';
+    }
+    echo '</tbody></table></div><p id="copy-status" role="status" aria-live="polite"></p>';
+}
+
+function tiktokBcCard(array $centers,string $selected,array $accounts,array $forms): void {
     echo '<div class="card" id="business-centers"><h2>Business Center</h2>';
     echo '<form method="post" class="actions">'.csrf()
         .'<button name="op" value="tiktok_bc_refresh">Обновить БЦ и кабинеты из TikTok</button></form>';
@@ -210,6 +248,7 @@ function tiktokBcCard(array $centers,string $selected,array $accounts): void {
         echo '<button name="op" value="tiktok_bc_choose">Показать кабинеты</button></form>';
         if($selected!==''){
             $view=$centers[$selected];
+            if($view['loaded'])tiktokBcFormsCard($forms);
             if($view['accounts']){
                 echo '<details class="bc-directory" open><summary>Кабинеты · '.count($view['accounts']).'</summary><ul class="bc-account-list">';
                 foreach(array_intersect_key($accounts,$view['accounts']) as $id=>$name){

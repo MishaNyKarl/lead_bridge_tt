@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.8';
+const BRIDGE_VERSION = '1.20.9';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -72,6 +72,7 @@ require_once __DIR__.'/ui.php'; // __UI_MODULE__
 require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__
 require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
+require_once __DIR__.'/manual_import.php'; // __MANUAL_IMPORT_MODULE__
 require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
 require_once __DIR__.'/tiktok_bc.php'; // __TIKTOK_BC_MODULE__
 require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
@@ -455,6 +456,7 @@ function mutate(): void {
         db()->exec('BEGIN IMMEDIATE');try{accountMutation($op);opsRecheck();db()->exec('COMMIT');}catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}return;
     }
     if(accountMutation($op))return;
+    if($op==='manual_import_xlsx')manualImportMutation();
     if(googleMutation($op)||tiktokMutation($op,$me))return;
     if($op==='postback_provider'){
         $id=required($_POST,'id',80);uiEntity($id,'partner');$provider=required($_POST,'postback_provider',30);
@@ -606,6 +608,8 @@ HTML;
         <li>Откройте источник и выберите «Включить приём и отправку». Когда TikTok подтвердит подписку, новые лиды будут проверяться через API и появляться в «Журнале лидов». Для источника видны последние уведомления и причины отказов.</li>
         <li>Для временной остановки нажмите «Приостановить приём». Лиды, уже переданные в рабочую очередь, продолжают обрабатываться.</li>
       </ol>
+      <h3>Ручное закидывание</h3>
+      <p>Откройте нужную активную связку и загрузите выгрузку TikTok XLSX в разделе «Ручное закидывание». Для файла с несколькими формами укажите нужный Form ID. Уже принятые Lead ID и тестовые строки будут пропущены. Результат отправки можно проверить в «Журнале лидов».</p>
       <h3>Переключайтесь между Business Center</h3>
       <p>В разделе TikTok откройте «Business Center» и нажмите «Обновить БЦ и кабинеты из TikTok». Выберите БЦ и нажмите «Показать кабинеты». Этот фильтр действует в списках форм и при настройке приёма. Свои группы можно собрать через «Добавить БЦ вручную».</p>
       <p>Для автозалива выберите БЦ и откройте «Формы с включённым приёмом». Нажмите «Скопировать Form ID» рядом с нужной связкой. Общая форма отображается одной строкой, даже когда приём включён в нескольких кабинетах.</p>
@@ -769,7 +773,7 @@ function panel(): void {
         }
         else{
             $compactRoute=$page==='route'&&$edit!=='';
-            if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div><div class="card"><h2>TikTok API</h2><a href="?page=tiktok&amp;intake_route='.rawurlencode($edit).'#tiktok-intake">Подключить форму к этой связке →</a></div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
+            if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div>';manualImportCard($edit,$v);echo '<div class="card"><h2>TikTok API</h2><a href="?page=tiktok&amp;intake_route='.rawurlencode($edit).'#tiktok-intake">Подключить форму к этой связке →</a></div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
             echo '<div class="card"><h2>'.($edit?'Редактирование':'Новая запись').'</h2><form method="post">'.csrf().'<input type="hidden" name="op" value="save"><input type="hidden" name="kind" value="'.$page.'"><input type="hidden" name="id" value="'.h($edit).'">';if($page==='route')routePartnerSelect($v['partner']??'');input('name','Название',$v['name']??'');if(isAdmin()){if(!$edit)options('owner','Владелец',accountOptions(),currentUser()['id']);else echo '<p class="muted">Владелец: '.h(accountOptions()[ownerOf($edit)]??'').'</p>';}
             if($page==='tracker'){options('version','Версия',['v1'=>'Binom v1','v2'=>'Binom v2'],$v['version']??'v1');input('click_url','Полный Click URL без параметров (например https://tracker.com/click.php)',$v['click_url']??'','url');input('api_key','API key — оставьте пустым, чтобы сохранить текущий','','password',!$edit);echo '<p class="muted">Для v1: используется clickid из ответа Click API; старый параметр binom_click_id в URL оффера также поддерживается. Для v2: обычно используется /click. Ключ для v1: Settings → API; для v2: API_KEY из Settings → Click API. Проверка связки создаёт технический клик без отправки в ПП.</p>';}
             elseif($page==='partner'){options('type','Партнёрка для отправки',postbackProviders(),$v['type']??'lemonad');echo '<fieldset data-partner-account style="border:0;padding:0;min-width:0" '.(($v['type']??'lemonad')==='lemonad'?'hidden disabled':'').'>';options('account_type','Тип аккаунта',['webmaster'=>'Вебмастер','agency'=>'Агентство'],partnerAccountType($v));echo '<p class="muted">Выберите тип, выданный вам партнёркой. Вебмастеру нужен ID потока; агентству — только ID оффера. Изменение применяется к новым заявкам всех связок этого аккаунта; уже принятые заявки сохраняют прежние настройки.</p></fieldset>';echo '<p class="muted">Адрес API выбирается автоматически по партнёрке. Сеть существующей записи менять нельзя; тип аккаунта можно изменить выше. Skylead/Cashfactories/Offerstore: токен из профиля; попросите менеджера включить отправку по API.</p>'; input('token','Токен аккаунта — пустое поле сохраняет текущий','','password',!$edit);}
@@ -821,14 +825,15 @@ function panel(): void {
             // The TikTok worker records `queued` atomically with the lead insert. A duplicate
             // notification must not change the source of a lead already received via Sheets.
             // Start with sources so SQLite looks up the inbox by its (source, lead) key.
-            $rows=sql("SELECT leads.*, EXISTS (
+            manualImportSchema();
+            $rows=sql("SELECT leads.*, EXISTS (SELECT 1 FROM manual_import_leads m WHERE m.lead=leads.id) AS from_manual_import, EXISTS (
                 SELECT 1 FROM tiktok_sources s CROSS JOIN tiktok_inbox i
                 WHERE s.route=leads.route AND i.source=s.id AND i.lead=leads.external_id AND i.state='queued'
             ) AS from_tiktok_api FROM leads ".$where.' ORDER BY '.leadOrder($routes).' LIMIT 50 OFFSET '.$offset,$params)->fetchAll();
             foreach($rows as $l){
-                $source=$l['from_tiktok_api']
+                $source=$l['from_manual_import']?'<span class="badge">Ручное закидывание</span>':($l['from_tiktok_api']
                     ?'<span class="badge source-tiktok">TikTok API</span>'
-                    :'<span class="badge source-sheets">Google Sheets</span>';
+                    :'<span class="badge source-sheets">Google Sheets</span>');
                 echo '<tr><td>'.h(displayDate($l['created'])).'</td><td><a href="?page=leads&id='.h($l['id']).'">'.h($l['external_id']).'</a></td><td>'.$source.'</td><td>'.h($routes[$l['route']]['name']??$l['route']).'</td><td><span class="badge '.($l['state']==='sent'?'good':(str_contains($l['state'],'review')?'warn':'')).'">'.h($l['state']).'</span></td><td>'.h($l['click_id']).'</td></tr>';
             }
             if(!$rows)echo '<tr><td colspan="6" class="muted">Лидов пока нет</td></tr>';

@@ -1,5 +1,5 @@
 <?php
-const MANUAL_IMPORT_BYTES=2*1024*1024;
+const MANUAL_IMPORT_BYTES=950*1024;
 
 function manualImportSchema(): void {
     db()->exec('CREATE TABLE IF NOT EXISTS manual_import_leads (lead TEXT PRIMARY KEY REFERENCES leads(id))');
@@ -94,7 +94,7 @@ function manualImportMutation(): never {
     $file=$_FILES['manual_xlsx']??null;
     if(($file['error']??null)!==UPLOAD_ERR_OK||($file['size']??0)>MANUAL_IMPORT_BYTES
         ||!is_uploaded_file($file['tmp_name']??'')||!preg_match('/\.xlsx$/iD',$file['name']??'')){
-        throw new InvalidArgumentException('Выберите файл XLSX размером до 2 МБ.');
+        throw new InvalidArgumentException('Выберите файл XLSX размером до 950 КБ.');
     }
     $rows=manualImportRead($file['tmp_name']);
     $form=manualImportSelection($rows,$form);
@@ -121,7 +121,7 @@ function manualImportCard(string $routeId,array $route): void {
         }
         echo '<p><a href="?page=leads">Открыть журнал лидов</a></p>';
     }
-    echo '<p>Загрузите выгрузку TikTok (.xlsx, до 2 МБ и 2000 строк). Новые лиды попадут в очередь этой связки.</p>';
+    echo '<p>Загрузите выгрузку TikTok (.xlsx, до 950 КБ и 2000 строк). Новые лиды попадут в очередь этой связки.</p>';
     if(empty($route['active'])){echo '<p>Сначала включите связку.</p></details>';return;}
     echo '<form method="post" enctype="multipart/form-data" action="?page=route&amp;edit='.h(rawurlencode($routeId)).'#manual-import">'.csrf()
         .'<input type="hidden" name="op" value="manual_import_xlsx"><input type="hidden" name="id" value="'.h($routeId).'">';

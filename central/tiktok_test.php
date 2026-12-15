@@ -586,6 +586,19 @@ $bcDenied=static fn()=>['code'=>403,'error'=>'','body'=>'{"code":40001,"request_
 check($ok===0&&$retained===$bcCatalog&&str_contains($errors[0],'Request ID 0123456789abcdef'),
     'failed BC refresh preserves cache and reports the provider request ID');
 
+[$full,$ok,$errors]=tiktokBcSync([],$bcGrants,'',true,$bcHttp);
+$fullView=tiktokBcView($full,$bcGrants);
+check($ok===5&&!$errors&&$fullView[$bcA]['accounts']===[$b=>'Cabinet A']
+    &&$fullView[$bcB]['accounts']===[$b=>'Cabinet A',$c=>'Cabinet B'],
+    'one directory refresh loads all centers and their authorized advertisers');
+$partialHttp=static function($url,$body,$headers)use($bcHttp,$bcDenied,$bcA){
+    return str_contains($url,'/bc/asset/get/')&&str_contains($url,'bc_id='.$bcA)
+        ?$bcDenied():$bcHttp($url,$body,$headers);
+};
+[$partial,$ok,$errors]=tiktokBcSync($full,$bcGrants,'',true,$partialHttp);
+check($ok===4&&count($errors)===1&&tiktokBcView($partial,$bcGrants)===$fullView,
+    'an asset lookup failure retains that center and continues refreshing other centers');
+
 $manualId=tiktokBcSaveManual('a',$config,'','Fixture BC',[$b,$c,$b]);
 $manualGroups=tiktokBcManualGroups('a');
 check($manualGroups[$manualId]['ids']===[$b,$c]&&tiktokBcManualGroups('b')===[],

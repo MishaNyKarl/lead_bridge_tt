@@ -74,18 +74,25 @@ function tiktokBcSync(array $catalog,array $grants,string $centerId,bool $reload
         $previous=$catalog[$key]??[];
         if($centerId!==''&&!isset($previous[$centerId]))continue;
         if($centerId!==''&&!$reload&&$previous[$centerId]['accounts']!==null)continue;
-        try{
-            if($centerId===''){
+        if($centerId===''){
+            try{
                 $found=tiktokBcList('/v1.3/bc/get/',[],$grant['token'],$http,$deadline);
-                $centers=[];
-                foreach($found as $id=>$name)$centers[$id]=['name'=>$name,'accounts'=>$previous[$id]['accounts']??null];
-                $catalog[$key]=$centers;
-            }else{
-                $accounts=tiktokBcList('/v1.3/bc/asset/get/',['bc_id'=>$centerId,'asset_type'=>'ADVERTISER'],$grant['token'],$http,$deadline);
-                $catalog[$key][$centerId]['accounts']=array_intersect_key($accounts,array_fill_keys($grant['ids'],true));
-            }
+            }catch(InvalidArgumentException $e){$errors[$e->getMessage()]=$e->getMessage();continue;}
+            $centers=[];
+            foreach($found as $id=>$name)$centers[$id]=['name'=>$name,'accounts'=>$previous[$id]['accounts']??null];
+            $catalog[$key]=$centers;
             $finished++;
-        }catch(InvalidArgumentException $e){$errors[$e->getMessage()]=$e->getMessage();}
+            $toLoad=$reload?array_keys($centers):[];
+            // Resume with cabinets that have never been loaded before refreshing cached lists.
+            usort($toLoad,static fn($a,$b)=>($centers[$b]['accounts']===null)<=>($centers[$a]['accounts']===null));
+        }else $toLoad=[$centerId];
+        foreach($toLoad as $id){
+            try{
+                $accounts=tiktokBcList('/v1.3/bc/asset/get/',['bc_id'=>(string)$id,'asset_type'=>'ADVERTISER'],$grant['token'],$http,$deadline);
+                $catalog[$key][$id]['accounts']=array_intersect_key($accounts,array_fill_keys($grant['ids'],true));
+                $finished++;
+            }catch(InvalidArgumentException $e){$errors[$e->getMessage()]=$e->getMessage();}
+        }
     }
     return [$catalog,$finished,array_values($errors)];
 }
@@ -151,7 +158,7 @@ function tiktokBcMutation(string $op,string $owner): never {
     if($centerId!==''&&(!tiktokId($centerId)||!isset(tiktokBcView($catalog,$grants)[$centerId]))){
         throw new InvalidArgumentException('Business Center недоступен. Обновите список БЦ.');
     }
-    [$catalog,$finished,$errors]=tiktokBcSync($catalog,$grants,$centerId,$op==='tiktok_bc_reload');
+    [$catalog,$finished,$errors]=tiktokBcSync($catalog,$grants,$centerId,in_array($op,['tiktok_bc_refresh','tiktok_bc_reload'],true));
     opsRecheck();bridgeBackground($owner);
     if((tiktokConfig()['revision']??null)!==$config['revision']||tiktokGrants($owner,$config)!==$grants){
         throw new InvalidArgumentException('Доступ TikTok изменился. Обновите список БЦ.');
@@ -165,7 +172,7 @@ function tiktokBcMutation(string $op,string $owner): never {
         $_SESSION['tiktok_flash']=['error'=>($finished?'Список обновлён частично. ':'').implode(' ',array_slice($errors,0,3))
             .' Если TikTok отказал в доступе, проверьте разрешения /bc/get/ и /bc/asset/get/ и обновите авторизацию.'];
     }elseif($finished){
-        $_SESSION['tiktok_flash']=['notice'=>$centerId===''?'Список Business Center обновлён.':'Кабинеты Business Center загружены.'];
+        $_SESSION['tiktok_flash']=['notice'=>$centerId===''?'БЦ и кабинеты загружены из TikTok.':'Кабинеты Business Center загружены.'];
     }
     redirect('?page=tiktok#business-centers');
 }
@@ -186,15 +193,19 @@ function tiktokBcManualEditor(array $accounts,string $id='',array $group=[]): vo
 function tiktokBcOptions(array $centers): array {
     $options=[''=>'Все подключённые кабинеты'];
     foreach($centers as $id=>$center){
-        $options[$id]=!empty($center['manual'])?$center['name'].' · вручную':($center['name']?:'Business Center').' · '.$id;
+        $label=$center['name']?:'Business Center';
+        $label.=!empty($center['manual'])?' · вручную':' · '.$id;
+        $options[$id]=$label.($center['loaded']?' · кабинетов: '.count($center['accounts']):' · кабинеты ещё не загружены');
     }
     return $options;
 }
 
 function tiktokBcCard(array $centers,string $selected,array $accounts): void {
     echo '<div class="card" id="business-centers"><h2>Business Center</h2>';
+    echo '<form method="post" class="actions">'.csrf()
+        .'<button name="op" value="tiktok_bc_refresh">Обновить БЦ и кабинеты из TikTok</button></form>';
     if($centers){
-        echo '<form method="post">'.csrf();
+        echo '<form method="post" class="bc-select">'.csrf();
         options('business_center','Выберите БЦ',tiktokBcOptions($centers),$selected,false);
         echo '<button name="op" value="tiktok_bc_choose">Показать кабинеты</button></form>';
         if($selected!==''){
@@ -215,7 +226,7 @@ function tiktokBcCard(array $centers,string $selected,array $accounts): void {
             if(!empty($view['manual']))tiktokBcManualEditor($accounts,$selected,$view);
         }
     }else{
-        echo '<p>Добавьте БЦ вручную и распределите уже подключённые кабинеты.</p>';
+        echo '<p>Загрузите БЦ и кабинеты из TikTok или добавьте свою группу вручную.</p>';
     }
     tiktokBcManualEditor($accounts);
     echo '<details><summary>Подписать кабинеты вручную</summary><form method="post">'.csrf().'
@@ -223,8 +234,8 @@ function tiktokBcCard(array $centers,string $selected,array $accounts): void {
         <label>Две колонки — ID и название кабинета<textarea name="account_aliases" rows="4" maxlength="100000" required></textarea></label>
         <p>Скопируйте обе колонки из таблицы и вставьте сюда. Ручные названия действуют в вашем Lead Bridge.</p>
         <button>Сохранить названия</button></form></details>
-        <details><summary>Обновить список из TikTok</summary><form method="post">'.csrf().'<div class="actions">
-        <button class="secondary" name="op" value="tiktok_refresh_names">Обновить названия кабинетов</button><button class="secondary" name="op" value="tiktok_bc_refresh">Обновить список БЦ</button>';
+        <details><summary>Дополнительные действия</summary><form method="post">'.csrf().'<div class="actions">
+        <button class="secondary" name="op" value="tiktok_refresh_names">Обновить названия кабинетов</button>';
     if($selected!==''&&empty($centers[$selected]['manual'])){
         echo '<input type="hidden" name="business_center" value="'.h($selected).'"><button class="secondary" name="op" value="tiktok_bc_reload">Обновить кабинеты БЦ</button>';
     }

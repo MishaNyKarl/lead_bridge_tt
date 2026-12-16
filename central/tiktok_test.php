@@ -464,15 +464,36 @@ tiktokIntakeTick(fn()=>reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$r
 check(tiktokIntakeExistingLead('a',$recoveryLead)&&!tiktokIntakeExistingLead('a',$wrongResponseLead)
     &&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$wrongResponseLead])->fetchColumn()==='review',
     'recovered lead must pass the usual provider validation before dispatch');
+check(sql('SELECT message FROM tiktok_inbox WHERE lead=?',[$wrongResponseLead])->fetchColumn()===TIKTOK_INTAKE_ID_MISMATCH,
+    'successful API response with a different Lead ID is classified separately');
+$source=tiktokIntakeSource($config,'a',$sourceId);
+$exportRows=iterator_to_array(tiktokRecoveryRows($csv,$sourceForm,$recoveryNow-120,$recoveryNow));
+$exactRow=array_values(array_filter($exportRows,static fn($r)=>$r['lead_id']===$wrongResponseLead))[0];
+tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>$exactRow],$recoveryNow+16);
+check(!tiktokIntakeExistingLead('a',$wrongResponseLead),'an export cannot guess custom field mappings');
+sql("UPDATE tiktok_sources SET phone_field='phone_number' WHERE id=?",[$sourceId]);
+tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>['advertiser_id'=>'42']+$exactRow],$recoveryNow+16);
+check(!tiktokIntakeExistingLead('a',$wrongResponseLead),'export with a conflicting advertiser remains in review');
+sql("UPDATE tiktok_inbox SET message='TikTok не подтвердил нужную форму, кабинет или лид.' WHERE source=? AND lead=?",
+    [$sourceId,$wrongResponseLead]);
+tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>$exactRow],$recoveryNow+16);
+check(!tiktokIntakeExistingLead('a',$wrongResponseLead),'older generic reviews are not reprocessed');
+sql('UPDATE tiktok_inbox SET message=? WHERE source=? AND lead=?',[TIKTOK_INTAKE_ID_MISMATCH,$sourceId,$wrongResponseLead]);
+tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>['name'=>'Export fixture']+$exactRow],$recoveryNow+16);
+tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>['name'=>'Export fixture']+$exactRow],$recoveryNow+17);
+$exact=sql('SELECT payload,state FROM leads WHERE external_id=?',[$wrongResponseLead])->fetchAll();
+check(count($exact)===1&&$exact[0]['state']==='queued'
+    &&unseal($exact[0]['payload'])['phone']==='+12025550129','a matching export queues exactly once using its own answers');
+sql("UPDATE tiktok_sources SET phone_field='mobile' WHERE id=?",[$sourceId]);
 $recoveryTrace=implode(' ',sql("SELECT data FROM tiktok_delivery_trace WHERE phase='recovery' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN));
 check(str_contains($recoveryTrace,'recovery_discovered')&&str_contains($recoveryTrace,'20261201163727F28FFD71AF3692E6E522')
     &&!str_contains($recoveryTrace,'5550129')&&!str_contains($recoveryTrace,'token-two'),'recovery traces omit contacts and credentials');
 $zipFixture=base64_decode('UEsDBBQAAAAIAGVskF2ssoU2HgAAACMAAAALAAAAZml4dHVyZS5jc3bLSU1Mic9M0UnLL8oF0RBeclFqYklqSnxJZm4qFwBQSwECFAMUAAAACABlbJBdrLKFNh4AAAAjAAAACwAAAAAAAAAAAAAAgAEAAAAAZml4dHVyZS5jc3ZQSwUGAAAAAAEAAQA5AAAARwAAAAAA',true);
 check(tiktokRecoveryCsvFiles($zipFixture,'zip')===["lead_id,form_id,ad_id,created_time\n"],'ZIP exports are read in memory');
 rejects(fn()=>tiktokRecoveryCsvFiles('invalid','zip'),'malformed ZIP cannot enqueue leads');
-check(tiktokRecoveryLeadIds("\xEF\xBB\xBF",$sourceForm,$recoveryNow-120,$recoveryNow)===[],
+check(iterator_to_array(tiktokRecoveryRows("\xEF\xBB\xBF",$sourceForm,$recoveryNow-120,$recoveryNow))===[],
     'TikTok export containing only a UTF-8 BOM counts as empty');
-rejects(fn()=>tiktokRecoveryLeadIds('unexpected',$sourceForm,$recoveryNow-120,$recoveryNow),
+rejects(fn()=>iterator_to_array(tiktokRecoveryRows('unexpected',$sourceForm,$recoveryNow-120,$recoveryNow)),
     'unexpected download content still fails validation');
 sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
 tiktokRecoveryTick(static function(){throw new LogicException('Paused source must not start a recovery task');},$recoveryNow+2000);

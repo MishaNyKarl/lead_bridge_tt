@@ -291,7 +291,10 @@ function tiktokDeliveryTraceCard(): void {
         'recovery_status_ok'=>'TikTok вернул статус выгрузки','recovery_status_failed'=>'Ошибка проверки статуса выгрузки',
         'recovery_download_ok'=>'Выгрузка прочитана','recovery_download_failed'=>'Выгрузку прочитать не удалось',
         'recovery_discovered'=>'Lead ID найден в резервной выгрузке',
-        'recovery_format_unsupported'=>'Формат выгрузки не поддерживается','recovery_task_failed'=>'TikTok не подготовил выгрузку'
+        'recovery_format_unsupported'=>'Формат выгрузки не поддерживается','recovery_task_failed'=>'TikTok не подготовил выгрузку',
+        'lead_read_id_mismatch'=>'TikTok вернул другой Lead ID',
+        'recovery_exact_export_queued'=>'Точная строка из выгрузки передана в очередь',
+        'recovery_exact_export_review'=>'Точная строка требует проверки полей'
     ];
     $keys=['lead_id'=>'Lead ID','advertiser_id'=>'Кабинет','page_id'=>'Form ID','library_id'=>'Библиотека',
         'subscription_id'=>'Подписка','http'=>'HTTP','provider_code'=>'Код TikTok','webhook_request_id'=>'Request ID вебхука',

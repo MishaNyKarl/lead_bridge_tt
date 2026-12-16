@@ -1,4 +1,6 @@
 <?php
+const TIKTOK_INTAKE_ID_MISMATCH='TikTok вернул другой Lead ID. Повторная сверка по выгрузке.';
+
 function tiktokIntakeSchema(): void {
     db()->exec("CREATE TABLE IF NOT EXISTS tiktok_sources (
         id INTEGER PRIMARY KEY, app TEXT NOT NULL, owner TEXT NOT NULL, advertiser TEXT NOT NULL,
@@ -225,6 +227,13 @@ function tiktokIntakeRead(array $source,string $lead,string $token,callable $htt
     $query=http_build_query($params+['advertiser_id'=>$source['advertiser']]);
     try {
         $data=tiktokCall(TIKTOK_API.'/v1.3/lead/get/?'.$query,null,$headers,$http,$diagnostic,$context);
+        $meta=$data['meta_data']??[];
+        $returned=tiktokIntakeId($meta['lead_id']??null);
+        if($returned!==''&&$returned!==$lead&&tiktokIntakeId($meta['page_id']??null)===$source['form']
+            &&in_array(tiktokIntakeId($meta['advertiser_id']??null),['',$source['advertiser']],true)
+            &&($meta['lead_source']??'INSTANT_FORM')==='INSTANT_FORM'&&empty($meta['is_test'])){
+            throw new InvalidArgumentException(TIKTOK_INTAKE_ID_MISMATCH);
+        }
         return tiktokIntakePayload($source,$lead,$data);
     }catch(InvalidArgumentException $e){
         if($source['library']===''||!in_array($diagnostic['code']??null,[40001,40002],true))throw $e;
@@ -306,7 +315,7 @@ function tiktokIntakeTick(?callable $http=null): void {
             $trace($stage.'_retry');
         }else{
             tiktokIntakeFinish($source,'review',$message);
-            $trace($stage.'_review');
+            $trace($message===TIKTOK_INTAKE_ID_MISMATCH?'lead_read_id_mismatch':$stage.'_review');
         }
     }catch(Throwable $e){
         $trace($stage.'_error');

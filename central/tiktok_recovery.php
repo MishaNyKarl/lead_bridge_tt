@@ -46,10 +46,10 @@ PY;
     return $files;
 }
 
-function tiktokRecoveryLeadIds(string $csv,string $form,int $from,int $now): array {
+function tiktokRecoveryRows(string $csv,string $form,int $from,int $now): iterable {
     if(str_starts_with($csv,"\xEF\xBB\xBF"))$csv=substr($csv,3);
     // TikTok returns a BOM-only CSV when a form has no leads.
-    if(trim($csv)==='')return [];
+    if(trim($csv)==='')return;
     $stream=fopen('php://memory','w+');
     try{
         fwrite($stream,$csv);
@@ -59,7 +59,6 @@ function tiktokRecoveryLeadIds(string $csv,string $form,int $from,int $now): arr
         if(array_diff(['lead_id','form_id','ad_id','created_time'],$columns)||count($columns)!==count(array_unique($columns))){
             throw new InvalidArgumentException('TikTok вернул выгрузку без нужных колонок.');
         }
-        $leads=[];
         while(($row=fgetcsv($stream,0,',','"',''))!==false){
             if($row===[null])continue;
             if(count($row)!==count($columns))throw new InvalidArgumentException('TikTok вернул неполную строку выгрузки.');
@@ -71,13 +70,30 @@ function tiktokRecoveryLeadIds(string $csv,string $form,int $from,int $now): arr
             $date=DateTimeImmutable::createFromFormat('!Y-m-d H:i:sP',$value);
             if(!$date||$date->format('Y-m-d H:i:sP')!==$value)continue;
             $created=$date->getTimestamp();
-            if($created>=$from&&$created<=$now+300)$leads[$row['lead_id']]=$row['lead_id'];
+            if($created>=$from&&$created<=$now+300)yield ['_created'=>$created]+$row;
         }
-        return array_values($leads);
     }finally{fclose($stream);}
 }
 
-function tiktokRecoveryAdd(array $source,array $config,array $leads,int $now): void {
+function tiktokRecoveryExactPayload(array $source,array $row): array {
+    if(!in_array($source['name_field'],['','name'],true)||$source['phone_field']!=='phone_number'
+        ||!isset($row['phone number'])||($source['name_field']==='name'&&!isset($row['name']))
+        ||!in_array($row['advertiser_id']??'',['',$source['advertiser']],true)
+        ||!in_array($row['ad account']??'',['',$source['advertiser']],true)){
+        throw new InvalidArgumentException('Выгрузка не подтвердила кабинет или настроенные поля формы.');
+    }
+    return tiktokIntakePayload($source,$row['lead_id'],[
+        'meta_data'=>[
+            'lead_id'=>$row['lead_id'],'page_id'=>$row['form_id'],'advertiser_id'=>$source['advertiser'],
+            'ad_id'=>$row['ad_id'],'create_time'=>$row['_created'],
+            'campaign_id'=>$row['campaign_id']??'','adgroup_id'=>$row['adgroup_id']??'',
+            'campaign_name'=>$row['campaign_name']??'','adgroup_name'=>$row['adgroup_name']??'','ad_name'=>$row['ad_name']??''
+        ],
+        'lead_data'=>['name'=>$row['name']??'','phone_number'=>$row['phone number']]
+    ]);
+}
+
+function tiktokRecoveryAdd(array $source,array $config,array $rows,int $now): void {
     db()->exec('BEGIN IMMEDIATE');
     try{
         $fresh=tiktokIntakeSource($config,$source['owner'],(int)$source['id']);
@@ -86,12 +102,26 @@ function tiktokRecoveryAdd(array $source,array $config,array $leads,int $now): v
             return;
         }
         bridgeBackground($source['owner']);
-        tiktokIntakeRoute($source['owner'],$source['route']);
+        $route=tiktokIntakeRoute($source['owner'],$source['route']);
         $pending=(int)sql("SELECT COUNT(*) FROM tiktok_inbox WHERE source=? AND state='pending'",[$source['id']])->fetchColumn();
-        $added=[];
-        foreach($leads as $lead){
-            if($pending+count($added)>=2000)break;
+        $added=[];$exact=[];$review=[];
+        foreach($rows as $lead=>$row){
+            $lead=(string)$lead;
+            if($row===null)continue;
             if(tiktokIntakeExistingLead($source['owner'],$lead))continue;
+            $accepted=sql('SELECT state,message FROM tiktok_inbox WHERE source=? AND lead=?',[$source['id'],$lead])->fetch();
+            if(($accepted['state']??null)==='review'&&$accepted['message']===TIKTOK_INTAKE_ID_MISMATCH){
+                try{
+                    $payload=tiktokRecoveryExactPayload($fresh,$row);
+                    $receipt=enqueueUnlocked($source['route'],$route,$payload);
+                    if($receipt['stage']!=='queued')throw new RuntimeException('Unexpected TikTok export receipt');
+                    sql("UPDATE tiktok_inbox SET state='queued',message='' WHERE source=? AND lead=? AND state='review'",
+                        [$source['id'],$lead]);
+                    $exact[]=$lead;
+                }catch(InvalidArgumentException $e){$review[]=$lead;}
+                continue;
+            }
+            if($accepted||$pending+count($added)>=2000)continue;
             $insert=sql('INSERT OR IGNORE INTO tiktok_inbox(source,lead,received,next_at) VALUES(?,?,?,?)',
                 [$source['id'],$lead,$now,$now]);
             if($insert->rowCount())$added[]=$lead;
@@ -100,6 +130,9 @@ function tiktokRecoveryAdd(array $source,array $config,array $leads,int $now): v
     }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
     foreach($added as $lead){
         tiktokDeliveryTrace('recovery','recovery_discovered',tiktokDeliverySourceIds(['lead'=>$lead]+$source));
+    }
+    foreach(['recovery_exact_export_queued'=>$exact,'recovery_exact_export_review'=>$review] as $stage=>$leads){
+        foreach($leads as $lead)tiktokDeliveryTrace('recovery',$stage,tiktokDeliverySourceIds(['lead'=>$lead]+$source));
     }
 }
 
@@ -155,16 +188,19 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
                     throw new InvalidArgumentException('TikTok не подтвердил загрузку выгрузки.');
                 }
                 $from=max($since,(int)$source['started'],$now-86400);
-                $leads=[];
+                $rows=[];
                 foreach(tiktokRecoveryCsvFiles($response['body'],$format) as $csv){
-                    foreach(tiktokRecoveryLeadIds($csv,$source['form'],$from,$now) as $lead)$leads[$lead]=$lead;
+                    foreach(tiktokRecoveryRows($csv,$source['form'],$from,$now) as $row){
+                        $lead=$row['lead_id'];
+                        $rows[$lead]=array_key_exists($lead,$rows)&&$rows[$lead]!==$row?null:$row;
+                    }
                 }
             }catch(InvalidArgumentException $e){
                 tiktokDeliveryTrace('recovery','recovery_download_failed',$ids,$metrics);
                 return;
             }
             tiktokDeliveryTrace('recovery','recovery_download_ok',$ids,$metrics);
-            tiktokRecoveryAdd($source,$config,array_values($leads),$now);
+            tiktokRecoveryAdd($source,$config,$rows,$now);
             return;
         }
         $diagnostic=[];

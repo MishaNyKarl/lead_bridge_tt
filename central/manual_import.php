@@ -26,7 +26,7 @@ function manualImportRead(string $file): array {
     });
 }
 
-function manualImportSelection(array $rows,string $form): string {
+function manualImportSelection(array $rows,string $form,string $routeId,string $owner): string {
     if($form!==''&&!tiktokId($form))throw new InvalidArgumentException('Form ID должен состоять из цифр.');
     $forms=[];
     foreach($rows as $row){
@@ -37,6 +37,10 @@ function manualImportSelection(array $rows,string $form): string {
     if($form===''){
         if(count($forms)===1)return (string)array_key_first($forms);
         if($forms){
+            tiktokIntakeSchema();
+            $known=sql('SELECT DISTINCT form FROM tiktok_sources WHERE owner=? AND route=?',[$owner,$routeId])->fetchAll(PDO::FETCH_COLUMN);
+            $matches=array_intersect($known,array_keys($forms));
+            if(count($matches)===1)return reset($matches);
             $choices=[];
             foreach(array_slice($forms,0,10,true) as $id=>$count)$choices[]=$id.' ('.$count.')';
             throw new InvalidArgumentException('В файле несколько форм. Укажите Form ID нужной формы: '.implode(', ',$choices).'.');
@@ -92,15 +96,28 @@ function manualImportMutation(): never {
     $owner=ownerOf($routeId);
     $form=clean($_POST['manual_form_id']??'',40);
     $file=$_FILES['manual_xlsx']??null;
-    if(($file['error']??null)!==UPLOAD_ERR_OK||($file['size']??0)>MANUAL_IMPORT_BYTES
-        ||!is_uploaded_file($file['tmp_name']??'')||!preg_match('/\.xlsx$/iD',$file['name']??'')){
-        throw new InvalidArgumentException('Выберите файл XLSX размером до 950 КБ.');
+    $result=['route'=>$routeId,'owner'=>$owner,'form'=>$form];
+    $stage='upload';
+    try{
+        if(($file['error']??null)!==UPLOAD_ERR_OK||($file['size']??0)>MANUAL_IMPORT_BYTES
+            ||!is_uploaded_file($file['tmp_name']??'')||!preg_match('/\.xlsx$/iD',$file['name']??'')){
+            throw new InvalidArgumentException('Выберите файл XLSX размером до 950 КБ.');
+        }
+        $stage='read';
+        $rows=manualImportRead($file['tmp_name']);
+        $stage='select_form';
+        $result['form']=manualImportSelection($rows,$form,$routeId,$owner);
+        $stage='enqueue';
+        opsRecheck();
+        $result['report']=manualImportEnqueue($routeId,$owner,$rows,$result['form']);
+    }catch(InvalidArgumentException $e){
+        audit('manual_import_xlsx_rejected_'.$stage,$routeId);
+        $result['error']=$e->getMessage();
+    }catch(Throwable $e){
+        error_log('Bridge manual import: '.$stage.' route='.$routeId.' '.get_class($e));
+        throw $e;
     }
-    $rows=manualImportRead($file['tmp_name']);
-    $form=manualImportSelection($rows,$form);
-    opsRecheck();
-    $report=manualImportEnqueue($routeId,$owner,$rows,$form);
-    $_SESSION['manual_import_result']=['route'=>$routeId,'owner'=>$owner,'report'=>$report];
+    $_SESSION['manual_import_result']=$result;
     redirect('?page=route&edit='.rawurlencode($routeId).'#manual-import');
 }
 
@@ -111,8 +128,11 @@ function manualImportCard(string $routeId,array $route): void {
     echo '<details class="card" id="manual-import"'.($show||$posted?' open':'').'><summary>Ручное закидывание</summary>';
     if($show){
         unset($_SESSION['manual_import_result']);
+        if(isset($result['error']))echo '<p class="error" role="alert">'.h($result['error']).'</p>';
+    }
+    if($show&&isset($result['report'])){
         $r=$result['report'];
-        echo '<p role="status">В очереди: '.h($r['queued']).' · Уже в журнале: '.h($r['duplicates']).' · Другие формы: '.h($r['other_forms'])
+        echo '<p role="status">Form ID: '.h($result['form']).' · В очереди: '.h($r['queued']).' · Уже в журнале: '.h($r['duplicates']).' · Другие формы: '.h($r['other_forms'])
             .' · Тестовые: '.h($r['tests']).' · С ошибками: '.h($r['invalid']).'</p>';
         if($r['errors']){
             echo '<ul>';
@@ -125,8 +145,8 @@ function manualImportCard(string $routeId,array $route): void {
     if(empty($route['active'])){echo '<p>Сначала включите связку.</p></details>';return;}
     echo '<form method="post" enctype="multipart/form-data" action="?page=route&amp;edit='.h(rawurlencode($routeId)).'#manual-import">'.csrf()
         .'<input type="hidden" name="op" value="manual_import_xlsx"><input type="hidden" name="id" value="'.h($routeId).'">';
-    $formId=$_POST['manual_form_id']??null;
-    input('manual_form_id','Form ID — заполните, если в файле несколько форм',$posted&&tiktokId($formId)?$formId:'','text',false);
+    $formId=$posted?($_POST['manual_form_id']??null):($show&&isset($result['error'])?$result['form']:null);
+    input('manual_form_id','Form ID (если нужно выбрать форму вручную)',tiktokId($formId)?$formId:'','text',false);
     echo '<label>Выгрузка TikTok<input type="file" name="manual_xlsx" accept=".xlsx" required></label>'
         .'<button type="submit">Загрузить и поставить в очередь</button></form></details>';
 }

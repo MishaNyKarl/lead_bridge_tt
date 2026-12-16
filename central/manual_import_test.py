@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 import zipfile
 
 
-def workbook():
+def workbook(extra_rows=()):
     headers = ["lead_id", "form_id", "Source", "Name", "Phone number", "ad_id", "Ad account"]
     rows = [
         headers,
@@ -24,6 +24,7 @@ def workbook():
         ["7715740789908865002", "7714724138950328002", "Paid", "Other", "+27123456789", "", ""],
         ["7715740789908865003", "7714724138950328001", "Test", "Test", "+27123456789", "", ""],
         ["7715740789908865004", "7714724138950328001", "Paid", "Damaged ID", "+27123456789", "", ""],
+        *extra_rows,
     ]
     stream = io.BytesIO()
     xmlns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -57,7 +58,7 @@ with tempfile.TemporaryDirectory() as work:
     env = dict(os.environ, BRIDGE_DATA=work, BRIDGE_URL="https://bridge.example.com",
                BRIDGE_ADMIN_PASSWORD="fixture-admin-password-123")
     subprocess.run(["php", action, "init"], env=env, check=True, capture_output=True)
-    seed = """define('BRIDGE_TEST',true);require $argv[1];
+    seed = """define('BRIDGE_TEST',true);require $argv[1];tiktokIntakeSchema();
     foreach(['buyer-a','buyer-b'] as $owner){
       sql('INSERT INTO users VALUES(?,?,?,?,?,?,?)',[$owner,$owner,$owner,password_hash('fixture-password-123',PASSWORD_DEFAULT),'buyer',1,'epoch']);
     }
@@ -121,10 +122,21 @@ with tempfile.TemporaryDirectory() as work:
         db = sqlite3.connect(Path(work) / "bridge.sqlite")
         assert db.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 0
         form = "7714724138950328001"
+        other_form = "7714724138950328002"
+        with db:
+            db.executemany(
+                "INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state) "
+                "VALUES ('fixture-app',? ,? ,? ,'',? ,'name','phone','active')",
+                [("buyer-a", "111", form, "route-a"), ("buyer-b", "222", other_form, "foreign")],
+            )
         assert upload("foreign", form)[0] == 404
-        result = upload("route-a", form)[1]
+        result = upload("route-a")[1]
         for message in ["В очереди: 1", "Другие формы: 1", "Тестовые: 1", "С ошибками: 1"]:
             assert message in result, message
+        with db:
+            db.execute("INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state) "
+                       "VALUES ('fixture-app','buyer-a','333',?,'','route-a','name','phone','active')", (other_form,))
+        assert "несколько форм" in upload("route-a")[1]
         assert "Уже в журнале: 1" in upload("route-again", form)[1]
         assert db.execute("SELECT external_id,route,state FROM leads").fetchall() == [
             ("7715740789908865001", "route-a", "queued")]
@@ -133,6 +145,12 @@ with tempfile.TemporaryDirectory() as work:
             echo json_encode(unseal(sql('SELECT payload FROM leads')->fetchColumn()));""", action], env=env)
         payload = json.loads(payload)
         assert payload["phone"] == "+27123456789" and payload["advertiser_id"] == "7654256692209008661"
+        assert db.execute("SELECT COUNT(*) FROM audit WHERE event=? AND subject=?",
+                          ("manual_import_xlsx_rejected_select_form", "route-a")).fetchone()[0] == 2
+        file = workbook([str(7715740789908865100 + index), form, "Paid", "Fixture", "+27123456789"]
+                        for index in range(38))
+        assert "В очереди: 38" in upload("route-a", form)[1]
+        assert db.execute("SELECT COUNT(*) FROM leads WHERE route='route-a' AND state='queued'").fetchone()[0] == 39
         print("PASS manual XLSX: buyer-only upload, Form ID selection, safe IDs, cross-route dedup, test skip, journal source")
     finally:
         server.terminate()

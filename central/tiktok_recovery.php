@@ -47,9 +47,12 @@ PY;
 }
 
 function tiktokRecoveryLeadIds(string $csv,string $form,int $from,int $now): array {
+    if(str_starts_with($csv,"\xEF\xBB\xBF"))$csv=substr($csv,3);
+    // TikTok returns a BOM-only CSV when a form has no leads.
+    if(trim($csv)==='')return [];
     $stream=fopen('php://memory','w+');
     try{
-        fwrite($stream,str_starts_with($csv,"\xEF\xBB\xBF")?substr($csv,3):$csv);
+        fwrite($stream,$csv);
         rewind($stream);
         $columns=fgetcsv($stream,0,',','"','')?:[];
         $columns=array_map(static fn($v)=>strtolower(trim((string)$v)),$columns);

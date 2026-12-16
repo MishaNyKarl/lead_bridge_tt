@@ -470,6 +470,10 @@ check(str_contains($recoveryTrace,'recovery_discovered')&&str_contains($recovery
 $zipFixture=base64_decode('UEsDBBQAAAAIAGVskF2ssoU2HgAAACMAAAALAAAAZml4dHVyZS5jc3bLSU1Mic9M0UnLL8oF0RBeclFqYklqSnxJZm4qFwBQSwECFAMUAAAACABlbJBdrLKFNh4AAAAjAAAACwAAAAAAAAAAAAAAgAEAAAAAZml4dHVyZS5jc3ZQSwUGAAAAAAEAAQA5AAAARwAAAAAA',true);
 check(tiktokRecoveryCsvFiles($zipFixture,'zip')===["lead_id,form_id,ad_id,created_time\n"],'ZIP exports are read in memory');
 rejects(fn()=>tiktokRecoveryCsvFiles('invalid','zip'),'malformed ZIP cannot enqueue leads');
+check(tiktokRecoveryLeadIds("\xEF\xBB\xBF",$sourceForm,$recoveryNow-120,$recoveryNow)===[],
+    'TikTok export containing only a UTF-8 BOM counts as empty');
+rejects(fn()=>tiktokRecoveryLeadIds('unexpected',$sourceForm,$recoveryNow-120,$recoveryNow),
+    'unexpected download content still fails validation');
 sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
 tiktokRecoveryTick(static function(){throw new LogicException('Paused source must not start a recovery task');},$recoveryNow+2000);
 check($exportCalls===['create','status','download'],'paused source does not export');

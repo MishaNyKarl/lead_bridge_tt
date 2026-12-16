@@ -115,7 +115,7 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
         LEFT JOIN tiktok_recovery r ON r.source=s.id AND r.revision=?
         WHERE s.app=? AND s.state='active' AND s.subscription<>'' AND due<=CAST(? AS INTEGER)
           AND s.route NOT IN (SELECT id FROM deleted_routes)
-        ORDER BY due,s.id LIMIT 1",[$since,$config['revision'],$config['app_id'],$now])->fetch();
+        ORDER BY COALESCE(r.task,'')='',due,s.id LIMIT 1",[$since,$config['revision'],$config['app_id'],$now])->fetch();
     if(!$source)return;
     $task=$source['task']??'';
     $format=$source['format']??'';

@@ -267,7 +267,8 @@ function tiktokDeliveryTraceCard(): void {
     $rows=$lead===''
         ?sql('SELECT * FROM tiktok_delivery_trace ORDER BY id DESC LIMIT 50')
         :sql('SELECT * FROM tiktok_delivery_trace WHERE lead=? ORDER BY id DESC LIMIT 50',[$lead]);
-    $phases=['webhook'=>'Входящий вебхук','rejected'=>'Отказ на входе','api'=>'Запрос к TikTok','worker'=>'Обработка лида'];
+    $phases=['webhook'=>'Входящий вебхук','rejected'=>'Отказ на входе','api'=>'Запрос к TikTok','worker'=>'Обработка лида',
+        'recovery'=>'Резервная сверка'];
     $labels=[
         'received'=>'Уведомление принято','received_paused'=>'Принято, источник на паузе',
         'duplicate_webhook'=>'Повтор уведомления','test_lead_matched'=>'Получен тестовый лид',
@@ -285,7 +286,12 @@ function tiktokDeliveryTraceCard(): void {
         'library_lead_read_ok'=>'Лид прочитан через библиотеку','library_lead_read_failed'=>'Чтение через библиотеку завершилось ошибкой',
         'ad_check_ok'=>'TikTok ответил на запрос объявления','ad_check_failed'=>'Ошибка запроса объявления',
         'lead_read_review'=>'Лид требует проверки','lead_read_retry'=>'Запланирована повторная попытка чтения',
-        'authorization_review'=>'Доступ к источнику требует проверки','dispatch_queue_review'=>'Не удалось поставить лид в очередь'
+        'authorization_review'=>'Доступ к источнику требует проверки','dispatch_queue_review'=>'Не удалось поставить лид в очередь',
+        'recovery_create_ok'=>'Запрошена выгрузка лидов','recovery_create_failed'=>'Ошибка создания выгрузки',
+        'recovery_status_ok'=>'TikTok вернул статус выгрузки','recovery_status_failed'=>'Ошибка проверки статуса выгрузки',
+        'recovery_download_ok'=>'Выгрузка прочитана','recovery_download_failed'=>'Выгрузку прочитать не удалось',
+        'recovery_discovered'=>'Lead ID найден в резервной выгрузке',
+        'recovery_format_unsupported'=>'Формат выгрузки не поддерживается','recovery_task_failed'=>'TikTok не подготовил выгрузку'
     ];
     $keys=['lead_id'=>'Lead ID','advertiser_id'=>'Кабинет','page_id'=>'Form ID','library_id'=>'Библиотека',
         'subscription_id'=>'Подписка','http'=>'HTTP','provider_code'=>'Код TikTok','webhook_request_id'=>'Request ID вебхука',

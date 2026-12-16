@@ -33,6 +33,7 @@ source=source.replace("require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_R
 source=source.replace("require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__",(root/'tiktok_delivery.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok_preview.php'; // __TIKTOK_PREVIEW_MODULE__",(root/'tiktok_preview.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/tiktok_intake.php'; // __TIKTOK_INTAKE_MODULE__",(root/'tiktok_intake.php').read_text(encoding='utf-8').removeprefix('<?php'))
+source=source.replace("require_once __DIR__.'/tiktok_recovery.php'; // __TIKTOK_RECOVERY_MODULE__",(root/'tiktok_recovery.php').read_text(encoding='utf-8').removeprefix('<?php'))
 ui=(root/'ui.php').read_text(encoding='utf-8').removeprefix('<?php')
 ui=ui.replace('__FAVICON_BASE64__',base64.b64encode((root/'assets'/'favicon.png').read_bytes()).decode('ascii'))
 for key,name in [('SETTINGS','settings'),('HELP','circle-question-mark'),('COPY','copy')]:

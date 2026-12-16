@@ -314,7 +314,7 @@ function tiktokIntakeTick(?callable $http=null): void {
     }
 }
 function tiktokIntakeWorkerTick(): void {
-    static $next=0;
+    static $next=0,$nextRecovery=0;
     if(time()<$next)return;
     $next=time()+2;
     $control=getenv('BRIDGE_CONTROL')?:home();
@@ -322,7 +322,13 @@ function tiktokIntakeWorkerTick(): void {
     $lock=fopen($control.'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');
     if(!$lock)return;
     try{
-        if(flock($lock,LOCK_EX|LOCK_NB)&&!is_file($control.'/deploy.pause'))tiktokIntakeTick();
+        if(flock($lock,LOCK_EX|LOCK_NB)&&!is_file($control.'/deploy.pause')){
+            tiktokIntakeTick();
+            if(time()>=$nextRecovery&&!is_file($control.'/deploy.pause')){
+                $nextRecovery=time()+4;
+                tiktokRecoveryTick();
+            }
+        }
     }catch(Throwable $e){error_log('Lead Bridge TikTok intake: '.get_class($e));}
     finally{fclose($lock);}
 }

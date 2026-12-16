@@ -17,9 +17,14 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
         $path=parse_url($url,PHP_URL_PATH);
         $operation=$path==='/open_api/v1.3/ad/get/'?'ad_check':
             (str_contains($url,'&library_id=')?'library_lead_read':'advertiser_lead_read');
-        $requestId=$data['request_id']??null;
+        $requestId=$data['request_id']??$response['request_id']??null;
         if(in_array('Access-Token: '.$requestId,$headers,true))$requestId=null;
-        tiktokDeliveryTrace('api',$operation.($outcome==='Ответ получен'?'_ok':'_failed'),tiktokDeliverySourceIds($source),[
+        $phase='api';
+        if(isset($context['recovery_operation'])){
+            $operation='recovery_'.$context['recovery_operation'];
+            $phase='recovery';
+        }
+        tiktokDeliveryTrace($phase,$operation.($outcome==='Ответ получен'?'_ok':'_failed'),tiktokDeliverySourceIds($source),[
             'http'=>$response['code']??null,'provider_code'=>$data['code']??null,
             'api_request_id'=>$requestId,'webhook_request_id'=>$source['request_id']
         ]);

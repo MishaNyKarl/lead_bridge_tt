@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.11';
+const BRIDGE_VERSION = '1.20.12';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -79,6 +79,7 @@ require_once __DIR__.'/tiktok_routing.php'; // __TIKTOK_ROUTING_MODULE__
 require_once __DIR__.'/tiktok_delivery.php'; // __TIKTOK_DELIVERY_MODULE__
 require_once __DIR__.'/tiktok_preview.php'; // __TIKTOK_PREVIEW_MODULE__
 require_once __DIR__.'/tiktok_intake.php'; // __TIKTOK_INTAKE_MODULE__
+require_once __DIR__.'/tiktok_recovery.php'; // __TIKTOK_RECOVERY_MODULE__
 function clean(mixed $v,int $max=250): string { if (!is_string($v)||strlen($v)>$max||preg_match('/[\x00-\x1F\x7F]/',$v)) throw new InvalidArgumentException('Некорректное текстовое поле'); return trim($v); }
 function required(array $a,string $k,int $max=250): string { $v=clean($a[$k]??'',$max); if($v==='') throw new InvalidArgumentException('Заполните поле: '.$k); return $v; }
 function publicUrl(string $url): string {
@@ -91,10 +92,14 @@ function httpRequest(string $url,?string $body,array $headers,int $timeout=40): 
     $ips=filter_var($host,FILTER_VALIDATE_IP)?[$host]:(gethostbynamel($host)?:[]);
     if (!$ips) return ['code'=>0,'error'=>'dns','body'=>''];
     foreach ($ips as $ip) if (!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)) throw new RuntimeException('Tracker must resolve to a public address');
-    $ch=curl_init($url); $result='';
+    $ch=curl_init($url); $result='';$requestId='';
     curl_setopt_array($ch,[CURLOPT_HTTPHEADER=>$headers,CURLOPT_CONNECTTIMEOUT=>min(10,$timeout),CURLOPT_TIMEOUT=>$timeout,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,CURLOPT_RESOLVE=>[$host.':443:'.$ips[0]],CURLOPT_WRITEFUNCTION=>function($c,$chunk)use(&$result){if(strlen($result)+strlen($chunk)>1048576)return 0;$result.=$chunk;return strlen($chunk);}]);
     if($body!==null)curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$body]);
-    curl_exec($ch); $r=['code'=>(int)curl_getinfo($ch,CURLINFO_HTTP_CODE),'error'=>curl_errno($ch)?'transport':'','body'=>$result]; curl_close($ch); return $r;
+    curl_setopt($ch,CURLOPT_HEADERFUNCTION,static function($c,string $header)use(&$requestId): int {
+        if(preg_match('/^x-tt-logid:\s*([a-f0-9]{16,64})\s*$/Di',$header,$match))$requestId=$match[1];
+        return strlen($header);
+    });
+    curl_exec($ch); $r=['code'=>(int)curl_getinfo($ch,CURLINFO_HTTP_CODE),'error'=>curl_errno($ch)?'transport':'','body'=>$result,'request_id'=>$requestId]; curl_close($ch); return $r;
 }
 function normalize(array $a): array {
     $r=['lead_id'=>required($a,'lead_id',40),'phone'=>required($a,'phone',20),'name'=>clean($a['name']??'Customer',200)?:'Customer'];
@@ -596,6 +601,7 @@ HTML;
         <li>В Lead Bridge откройте «TikTok → Приём заявок через TikTok API → Подключить общую форму». Вставьте Form ID, выберите общую связку и БЦ. Отметьте нужные кабинеты или нажмите «Выбрать все показанные». Для отдельного кабинета можно выбрать другую связку в его строке.</li>
         <li>Нажмите «Проверить и подготовить». Мост подберёт библиотеки и проверит поля для новых источников. По каждому кабинету вы увидите выбранную связку и результат проверки повтора Lead ID. Проверка маршрута проходит без постановки лидов в очередь.</li>
         <li>Нажмите «Включить приём для готовых кабинетов». Если библиотека не определилась однозначно или поля отличаются от стандартных, подготовьте этот кабинет отдельно через «Подготовить источник TikTok».</li>
+        <li>Bridge периодически сверяет активные источники с выгрузкой TikTok API и проверяет найденные Lead ID перед отправкой. Результат отправки виден в «Журнале лидов».</li>
       </ol>
       <h3>Проверьте первый реальный лид</h3>
       <p>Проверьте первую заявку в «Журнале лидов». Если она есть в TikTok Leads Center, но её нет в Lead Bridge, передайте администратору Lead ID, Form ID, ID кабинета и время создания. По журналу доставки администратор сверит вебхук, ответ TikTok API и постановку в очередь.</p>

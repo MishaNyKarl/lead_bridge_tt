@@ -410,7 +410,69 @@ check($apiTrace['http']===200&&$apiTrace['provider_code']===0
 check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$claim['lead_id']])===true,'existing Sheets-compatible ID can be received');
 tiktokIntakeTick($workingRead);
 check($readCalls===1&&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$claim['lead_id']])->fetchColumn()==='duplicate','existing owner lead is deduplicated across sources');
+$recoveryNow=time();
+$recoveryLead='9223372036854775991';
+$recoveryTask='9223372036854775992';
+$oldLead='9223372036854775993';
+$testExportLead='9223372036854775994';
+$foreignFormLead='9223372036854775995';
+$wrongResponseLead='9223372036854775996';
+setting('tiktok_recovery_since',(string)($recoveryNow-120));
+$at=gmdate('Y-m-d H:i:s',$recoveryNow).'(UTC+00:00)';
+$earlier=gmdate('Y-m-d H:i:s',$recoveryNow-121).'(UTC+00:00)';
+$csv="\xEF\xBB\xBFlead_id,form_id,ad_id,created_time,Source,Phone number\n";
+$csv.="$recoveryLead,$sourceForm,31,$at,Paid,+12025550129\n";
+$csv.="$recoveryLead,$sourceForm,31,$at,Paid,+12025550129\n";
+$csv.="$workingLead,$sourceForm,31,$at,Paid,+12025550129\n";
+$csv.="$oldLead,$sourceForm,31,$earlier,Paid,+12025550129\n";
+$csv.="$testExportLead,$sourceForm,31,$at,Test,+12025550129\n";
+$csv.="$foreignFormLead,$formId,31,$at,Paid,+12025550129\n";
+$csv.="$wrongResponseLead,$sourceForm,31,$at,Paid,+12025550129\n";
+$exportCalls=[];
+$export=static function($url,$body,$headers)use($b,$sourceForm,$recoveryTask,$csv,&$exportCalls){
+    if(str_contains($url,'/download/')){
+        parse_str(parse_url($url,PHP_URL_QUERY),$args);
+        $exportCalls[]='download';
+        check($body===null&&$headers===['Access-Token: token-two'],'recovery downloads with the cabinet grant');
+        $result=['code'=>200,'error'=>'','body'=>$csv,'request_id'=>'20261201163727F28FFD71AF3692E6E522'];
+    }else{
+        $args=json_decode($body,true,16,JSON_THROW_ON_ERROR);
+        $exportCalls[]=isset($args['task_id'])?'status':'create';
+        $result=reply(['task_id'=>$recoveryTask,'status'=>isset($args['task_id'])?'SUCCEED':'RUNNING','file_type'=>'csv']);
+    }
+    check($args['advertiser_id']===$b&&$args['page_id']===$sourceForm
+        &&(!isset($args['task_id'])||$args['task_id']===$recoveryTask),'recovery stays within the exact cabinet and form');
+    return $result;
+};
+tiktokRecoveryTick($export,$recoveryNow);
+tiktokRecoveryTick($export,$recoveryNow+1);
+tiktokRecoveryTick($export,$recoveryNow+15);
+tiktokRecoveryTick($export,$recoveryNow+15);
+check($exportCalls===['create','status','download'],'recovery respects the asynchronous export sequence');
+check(sql("SELECT lead FROM tiktok_inbox WHERE state='pending' ORDER BY lead")->fetchAll(PDO::FETCH_COLUMN)===[$recoveryLead,$wrongResponseLead],
+    'only new matching paid leads discovered in the export enter the intake inbox');
+check(!tiktokIntakeExistingLead('a',$recoveryLead),'export does not enqueue its own contacts');
+sql("UPDATE tiktok_inbox SET next_at=? WHERE state='pending' AND source=?",[time(),$sourceId]);
+tiktokIntakeTick(static function($url,$body,$headers)use($sourceForm,$recoveryLead){
+    parse_str(parse_url($url,PHP_URL_QUERY),$args);
+    check($args['lead_id']===$recoveryLead,'recovery uses the exported lead ID for the normal API read');
+    return reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$recoveryLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
+        'lead_data'=>['mobile'=>'+12025550130']]);
+});
+tiktokIntakeTick(fn()=>reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$recoveryLead,'ad_id'=>'31','create_time'=>gmdate('Y-m-d H:i:s')],
+    'lead_data'=>['mobile'=>'+12025550130']]));
+check(tiktokIntakeExistingLead('a',$recoveryLead)&&!tiktokIntakeExistingLead('a',$wrongResponseLead)
+    &&sql('SELECT state FROM tiktok_inbox WHERE lead=?',[$wrongResponseLead])->fetchColumn()==='review',
+    'recovered lead must pass the usual provider validation before dispatch');
+$recoveryTrace=implode(' ',sql("SELECT data FROM tiktok_delivery_trace WHERE phase='recovery' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN));
+check(str_contains($recoveryTrace,'recovery_discovered')&&str_contains($recoveryTrace,'20261201163727F28FFD71AF3692E6E522')
+    &&!str_contains($recoveryTrace,'5550129')&&!str_contains($recoveryTrace,'token-two'),'recovery traces omit contacts and credentials');
+$zipFixture=base64_decode('UEsDBBQAAAAIAGVskF2ssoU2HgAAACMAAAALAAAAZml4dHVyZS5jc3bLSU1Mic9M0UnLL8oF0RBeclFqYklqSnxJZm4qFwBQSwECFAMUAAAACABlbJBdrLKFNh4AAAAjAAAACwAAAAAAAAAAAAAAgAEAAAAAZml4dHVyZS5jc3ZQSwUGAAAAAAEAAQA5AAAARwAAAAAA',true);
+check(tiktokRecoveryCsvFiles($zipFixture,'zip')===["lead_id,form_id,ad_id,created_time\n"],'ZIP exports are read in memory');
+rejects(fn()=>tiktokRecoveryCsvFiles('invalid','zip'),'malformed ZIP cannot enqueue leads');
 sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
+tiktokRecoveryTick(static function(){throw new LogicException('Paused source must not start a recovery task');},$recoveryNow+2000);
+check($exportCalls===['create','status','download'],'paused source does not export');
 $mismatchLead='9223372036854775963';
 check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$mismatchLead])===true,'paused source keeps incoming hints');
 tiktokIntakeTick($workingRead);

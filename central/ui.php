@@ -58,10 +58,26 @@ function sortQuery(): string {
 function sortHeading(string $key,string $label,array $allowed): string {
     [$current,$dir]=tableSort($allowed);$selected=$current===$key;
     $q=['page'=>$_GET['page']??'leads'];
-    foreach(['state','owner'] as $param)if(isset($_GET[$param])&&is_string($_GET[$param]))$q[$param]=$_GET[$param];
+    foreach(['state','owner','archive','route','days','source'] as $param)if(isset($_GET[$param])&&is_string($_GET[$param]))$q[$param]=$_GET[$param];
     if(!$selected||$dir!=='desc'){$q['sort']=$key;$q['dir']=$selected?'desc':'asc';}
     $next=!$selected?'по возрастанию':($dir==='asc'?'по убыванию':'исходный порядок');
     return '<th aria-sort="'.($selected?($dir==='asc'?'ascending':'descending'):'none').'"><a class="sort-heading" href="?'.h(http_build_query($q)).'" title="Следующий клик: '.$next.'">'.h($label).'<span aria-hidden="true">'.($selected?($dir==='asc'?'↑':'↓'):'↕').'</span></a></th>';
+}
+function leadSourceSql(): string {
+    tiktokIntakeSchema();
+    manualImportSchema();
+    // A duplicate webhook does not change the source of a lead already received via Sheets.
+    return "CASE WHEN EXISTS (SELECT 1 FROM manual_import_leads m WHERE m.lead=l.id) THEN 'manual'
+        WHEN EXISTS (SELECT 1 FROM tiktok_inbox i JOIN tiktok_sources s ON s.id=i.source
+            WHERE i.lead=l.external_id AND i.state='queued' AND s.route=l.route) THEN 'tiktok'
+        ELSE 'sheets' END";
+}
+function leadSourceLabels(): array {
+    return ['tiktok'=>'TikTok API','sheets'=>'Google Sheets','manual'=>'Ручное закидывание'];
+}
+function leadSourceBadge(string $source): string {
+    $class=match($source){'tiktok'=>' source-tiktok','sheets'=>' source-sheets',default=>''};
+    return '<span class="badge'.$class.'">'.h(leadSourceLabels()[$source]).'</span>';
 }
 function entityDescription(string $page,array $e,string $id,bool $admin): string {
     return $page==='tracker'?'Binom '.$e['version'].' · '.$e['click_url']:($page==='partner'?(postbackProviders()[$e['type']??'lemonad']??'Unknown'):($admin?'':buyerLogin(ownerOf($id)).' · ').($e['active']?'Активна':'Черновик / пауза'));

@@ -87,7 +87,9 @@ function queueMonitorPanel(bool $overview,?array $initial): void {
     </div>
     <?php if($overview):?>
     <section class="card scroll" id="queue-monitor" aria-labelledby="queue-monitor-title">
-        <h2 id="queue-monitor-title">Мониторинг очереди</h2>
+        <div class="ov-summary-actions"><h2 id="queue-monitor-title">Мониторинг очереди</h2>
+            <a href="?page=tiktok">Подключения TikTok →</a>
+        </div>
         <p id="queue-health" role="status"<?=($message!==''?' class="error"':'')?>><?=h($message?:'Очереди без задержек. Ответов о лимитах за последние 30 минут нет.')?></p>
         <table>
             <thead><tr><th scope="col">Этап</th><th scope="col">В очереди</th><th scope="col">Ожидание самого старого</th></tr></thead>
@@ -99,9 +101,11 @@ function queueMonitorPanel(bool $overview,?array $initial): void {
             <?php endforeach;?>
             </tbody>
         </table>
-        <p>Ограничения TikTok API за 30 минут · <strong id="queue-limits"><?=h((string)($initial['limits']??'—'))?></strong></p>
-        <p>Пауза сверки TikTok · <strong id="queue-cooldown"><?=h($age(($initial['cooldown']??0)?:null))?></strong></p>
-        <p class="muted" id="queue-checked"><?=h(($initial['checked']??'')!==''?'Обновлено '.$initial['checked']:'Ожидаем данные')?></p>
+        <div class="ov-queue-footer">
+            <span>Лимиты TikTok за 30 мин · <strong id="queue-limits"><?=h((string)($initial['limits']??'—'))?></strong></span>
+            <span>Пауза сверки · <strong id="queue-cooldown"><?=h($age(($initial['cooldown']??0)?:null))?></strong></span>
+            <span class="muted" id="queue-checked"><?=h(($initial['checked']??'')!==''?'Обновлено '.$initial['checked']:'Ожидаем данные')?></span>
+        </div>
     </section>
     <?php endif;?>
     <script nonce="<?=h($GLOBALS['bridge_nonce'])?>">

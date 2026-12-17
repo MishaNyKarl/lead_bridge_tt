@@ -15,6 +15,7 @@ function tiktokIntakeSchema(): void {
         message TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(source,lead)
     );
     CREATE INDEX IF NOT EXISTS tiktok_inbox_due ON tiktok_inbox(state,next_at,source);
+    CREATE INDEX IF NOT EXISTS tiktok_inbox_queued_lead ON tiktok_inbox(lead,source) WHERE state='queued';
     CREATE INDEX IF NOT EXISTS tiktok_sources_owner ON tiktok_sources(app,owner);");
 }
 function tiktokIntakeSource(array $config,string $owner,int $source): array {
@@ -24,7 +25,7 @@ function tiktokIntakeSource(array $config,string $owner,int $source): array {
     return $row;
 }
 function tiktokIntakeRoute(string $owner,string $id): array {
-    if(ownerOf($id)!==$owner||routeDeleted($id))throw new InvalidArgumentException('Связка недоступна.');
+    if(ownerOf($id)!==$owner||routeDeleted($id)||routeArchivedAt($id)!=='')throw new InvalidArgumentException('Связка недоступна.');
     $route=entity($id,'route');
     if(empty($route['active']))throw new InvalidArgumentException('Сначала включите связку.');
     return $route;
@@ -63,8 +64,8 @@ function tiktokIntakeSave(array $config,string $owner,array $grants,array $input
     if((tiktokConfig()['revision']??null)!==$config['revision'])throw new InvalidArgumentException('Настройки приложения изменились.');
     tiktokIntakeSchema();
     $insert=sql("INSERT OR IGNORE INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state)
-        VALUES(?,?,?,?,?,?,?,?,'prepared')",[
-        $config['app_id'],$owner,$input['advertiser'],$input['form'],$input['library'],$input['route'],$input['name_field'],$input['phone_field']
+        SELECT ?,?,?,?,?,?,?,?,'prepared' WHERE NOT EXISTS (SELECT 1 FROM archived_routes WHERE id=?)",[
+        $config['app_id'],$owner,$input['advertiser'],$input['form'],$input['library'],$input['route'],$input['name_field'],$input['phone_field'],$input['route']
     ]);
     if(!$insert->rowCount())throw new InvalidArgumentException('Для этого кабинета и формы уже есть источник.');
     return (int)db()->lastInsertId();
@@ -79,11 +80,12 @@ function tiktokIntakeEnable(array $config,string $owner,int $sourceId,?callable 
     leadPreparation($source['route'],$route,$sample);
     if((tiktokConfig()['revision']??null)!==$config['revision'])throw new InvalidArgumentException('Настройки приложения изменились.');
     if($source['state']==='paused'){
-        sql("UPDATE tiktok_sources SET state='active',message='' WHERE id=? AND state='paused' AND subscription<>''",[$sourceId]);
+        sql("UPDATE tiktok_sources SET state='active',message='' WHERE id=? AND state='paused' AND subscription<>''
+            AND route NOT IN (SELECT id FROM archived_routes)",[$sourceId]);
         return;
     }
     $claim=sql("UPDATE tiktok_sources SET state='registering',started=?,message='Ответ TikTok о подписке ещё не подтверждён.'
-        WHERE id=? AND state='prepared'",[time(),$sourceId]);
+        WHERE id=? AND state='prepared' AND route NOT IN (SELECT id FROM archived_routes)",[time(),$sourceId]);
     if(!$claim->rowCount())throw new InvalidArgumentException('Проверьте текущее состояние подписки.');
     $scope=$source['library']===''?['advertiser_id'=>$source['advertiser']]:['library_id'=>$source['library']];
     $detail=$scope+['page_id'=>$source['form'],'access_token'=>$token];
@@ -104,9 +106,13 @@ function tiktokIntakeEnable(array $config,string $owner,int $sourceId,?callable 
         sql('UPDATE tiktok_sources SET state=?,message=? WHERE id=? AND state=?',[$definite?'prepared':'registering',$message,$sourceId,'registering']);
         return;
     }
-    sql("UPDATE tiktok_sources SET state='active',subscription=?,message='' WHERE id=? AND state='registering'",[
-        $subscription,$sourceId
-    ]);
+    db()->exec('BEGIN IMMEDIATE');
+    try{
+        $route=entity($source['route'],'route');
+        $state=!empty($route['active'])&&!routeDeleted($source['route'])&&routeArchivedAt($source['route'])===''?'active':'paused';
+        sql("UPDATE tiktok_sources SET state=?,subscription=?,message='' WHERE id=? AND state='registering'",[$state,$subscription,$sourceId]);
+        db()->exec('COMMIT');
+    }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
 }
 function tiktokIntakeContext(array $packet,int $depth=0): array {
     if($depth===8)return [];
@@ -161,19 +167,23 @@ function tiktokIntakeHint(string $app,array $packet,string $logId='',?string &$o
         $args[]=$library;
     }
     tiktokIntakeSchema();
-    $sources=sql('SELECT id,state FROM tiktok_sources WHERE '.implode(' AND ',$conditions).'
+    $sources=sql('SELECT id,state,route,EXISTS (SELECT 1 FROM archived_routes a WHERE a.id=tiktok_sources.route) AS archived
+        FROM tiktok_sources WHERE '.implode(' AND ',$conditions).'
         AND route IN (SELECT e.id FROM entities e WHERE e.owner=tiktok_sources.owner AND e.kind=\'route\'
             AND e.id NOT IN (SELECT id FROM deleted_routes)) LIMIT 2',$args)->fetchAll();
     if(!$sources){$outcome='source_not_found';return null;}
     if(count($sources)!==1){$outcome='ambiguous_source';return null;}
+    if($sources[0]['archived']){$outcome='source_archived';return true;}
     if($sources[0]['state']==='registering'){$outcome='source_registering';return false;}
     $source=(int)$sources[0]['id'];
     $now=time();
     $logId=preg_match('/^[a-f0-9]{16,64}$/Di',$logId)?$logId:'';
     $insert=sql("INSERT OR IGNORE INTO tiktok_inbox(source,lead,received,next_at,request_id)
-        SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM tiktok_inbox WHERE source=? AND state='pending')<2000",
-        [$source,$lead,$now,$now,$logId,$source]);
+        SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM tiktok_inbox WHERE source=? AND state='pending')<2000
+        AND NOT EXISTS (SELECT 1 FROM archived_routes WHERE id=?)",
+        [$source,$lead,$now,$now,$logId,$source,$sources[0]['route']]);
     if($insert->rowCount()>0){$outcome=$sources[0]['state']==='paused'?'received_paused':'received';return true;}
+    if(routeArchivedAt($sources[0]['route'])!==''){$outcome='source_archived';return true;}
     $duplicate=(bool)sql('SELECT 1 FROM tiktok_inbox WHERE source=? AND lead=?',[$source,$lead])->fetchColumn();
     $outcome=$duplicate?'duplicate_webhook':'queue_full';
     return $duplicate;

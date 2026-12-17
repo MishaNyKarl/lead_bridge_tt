@@ -235,10 +235,10 @@ function googleWrite(string $owner,string $book,string $sheet,array $updates,?ca
 }
 function googleSource(string $id): array {
     googleSchema();$u=requireUser();$s=sql('SELECT * FROM sheet_sources WHERE id=? AND active>=0',[$id])->fetch();
-    if(!$s||routeDeleted($s['route'])||(!isAdmin()&&$s['owner']!==$u['id']))throw new InvalidArgumentException('Подключение недоступно');return $s;
+    if(!$s||routeDeleted($s['route'])||routeArchivedAt($s['route'])!==''||(!isAdmin()&&$s['owner']!==$u['id']))throw new InvalidArgumentException('Подключение недоступно');return $s;
 }
 function googleSourceActive(string $id): bool {
-    return (bool)sql('SELECT 1 FROM sheet_sources WHERE id=? AND active=1 AND route NOT IN (SELECT id FROM deleted_routes)',[$id])->fetchColumn();
+    return (bool)sql('SELECT 1 FROM sheet_sources WHERE id=? AND active=1 AND route NOT IN (SELECT id FROM deleted_routes) AND route NOT IN (SELECT id FROM archived_routes)',[$id])->fetchColumn();
 }
 function googleDetachSource(string $id): string {
     googleSchema();db()->exec('BEGIN IMMEDIATE');
@@ -263,7 +263,7 @@ function googleCreateForRoute(string $routeId,?callable $http=null,string $attem
     if($attempt!=='')googleTrace('sheet_authorized',$attempt);
     db()->exec('BEGIN IMMEDIATE');
     try{
-        if(ownerOf($routeId)!==$owner||routeDeleted($routeId))throw new InvalidArgumentException('Связка удалена или её владелец изменился.');
+        if(ownerOf($routeId)!==$owner||routeDeleted($routeId)||routeArchivedAt($routeId)!=='')throw new InvalidArgumentException('Связка недоступна или её владелец изменился.');
         $existing=sql('SELECT id FROM sheet_sources WHERE owner=? AND route=? AND active>=0 ORDER BY rowid LIMIT 1',[$owner,$routeId])->fetchColumn();
         if($existing){db()->exec('COMMIT');return $existing;}
         $claim=sql('INSERT OR IGNORE INTO sheet_creations VALUES(?,?,?,?)',[$owner,$routeId,'pending',seal(['title'=>$route['name']])]);$send=$claim->rowCount()===1;
@@ -302,7 +302,7 @@ function googleCreateForRoute(string $routeId,?callable $http=null,string $attem
     $id=googleCreatedSourceId($owner,$routeId,$book);
     db()->exec('BEGIN IMMEDIATE');
     try{
-        if(ownerOf($routeId)!==$owner||routeDeleted($routeId))throw new InvalidArgumentException('Связка удалена или её владелец изменился. Подключение не сохранено.');
+        if(ownerOf($routeId)!==$owner||routeDeleted($routeId)||routeArchivedAt($routeId)!=='')throw new InvalidArgumentException('Связка недоступна или её владелец изменился. Подключение не сохранено.');
         $current=sql('SELECT data FROM sheet_creations WHERE owner=? AND route=?',[$owner,$routeId])->fetchColumn();
         if($current!==$op['data'])throw new InvalidArgumentException('Таблица уже отвязана или заменена. Обновите страницу.');
         sql('INSERT OR IGNORE INTO sheet_sources(id,owner,spreadsheet,sheet,route,data) VALUES(?,?,?,?,?,?)',[$id,$owner,$book,'0',$routeId,seal(['title'=>'Лиды','skip'=>[],'cursor'=>1])]);
@@ -371,6 +371,7 @@ function googleRouteControls(string $routeId): void {
 }
 function googleConnectSource(string $owner,string $book,string $sheet,string $route,bool $history,?callable $http=null,string $attempt=''): string {
     googleSchema();if(ownerOf($route)!==$owner)throw new InvalidArgumentException('Таблица и связка должны принадлежать одному баеру');
+    if(routeArchivedAt($route)!=='')throw new InvalidArgumentException('Связка в архиве. Сначала восстановите её.');
     $existing=sql('SELECT id,owner,route,data,active FROM sheet_sources WHERE spreadsheet=? AND sheet=?',[$book,$sheet])->fetch();
     if($existing){
         if($existing['owner']!==$owner||$existing['route']!==$route)throw new InvalidArgumentException('Этот лист закреплён за другой связкой. Выберите прежнюю связку или другой лист.');
@@ -386,7 +387,7 @@ function googleConnectSource(string $owner,string $book,string $sheet,string $ro
     googleWrite($owner,$book,$sheet,$updates,$http,$attempt);
     if($existing){
         $config=unseal($existing['data']);$config['title']=$tab['title'];$config['cursor']=1;
-        $restored=sql('UPDATE sheet_sources SET active=0,data=?,next_at=0,checked="",error="" WHERE id=? AND owner=? AND route=? AND active=? AND EXISTS (SELECT 1 FROM entities WHERE id=? AND owner=?) AND route NOT IN (SELECT id FROM deleted_routes)',[seal($config),$existing['id'],$owner,$route,GOOGLE_SOURCE_DETACHED,$route,$owner]);
+        $restored=sql('UPDATE sheet_sources SET active=0,data=?,next_at=0,checked="",error="" WHERE id=? AND owner=? AND route=? AND active=? AND EXISTS (SELECT 1 FROM entities WHERE id=? AND owner=?) AND route NOT IN (SELECT id FROM deleted_routes) AND route NOT IN (SELECT id FROM archived_routes)',[seal($config),$existing['id'],$owner,$route,GOOGLE_SOURCE_DETACHED,$route,$owner]);
         if(!$restored->rowCount())throw new InvalidArgumentException('Подключение изменилось. Обновите страницу.');
         audit('sheet_reattached',$existing['id']);return $existing['id'];
     }
@@ -397,8 +398,8 @@ function googleConnectSource(string $owner,string $book,string $sheet,string $ro
         if($limit>10000)throw new InvalidArgumentException('Для листа более 10 000 строк сначала подготовьте отдельный пустой лист');
         foreach(array_chunk(range(1,max(1,$limit-1)),200) as $chunk){$data=googleRows($owner,$book,$sheet,$chunk[0],end($chunk)+1,$http);foreach($data as $row){try{$v=googleValue($h,$row,['Lead ID','TikTok Lead ID'],true);if($v!=='')$skip[]=hash('sha256',$v);}catch(InvalidArgumentException $e){throw new InvalidArgumentException('В существующих строках есть повреждённый Lead ID. Исправьте его или подключите новый пустой лист.');}}}
     }
-    $saved=sql('INSERT INTO sheet_sources(id,owner,spreadsheet,sheet,route,data) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM deleted_routes WHERE id=?)',[$id,$owner,$book,$sheet,$route,seal(['title'=>$tab['title'],'skip'=>$skip,'cursor'=>1]),$route]);
-    if(!$saved->rowCount())throw new InvalidArgumentException('Связка удалена');
+    $saved=sql('INSERT INTO sheet_sources(id,owner,spreadsheet,sheet,route,data) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM deleted_routes WHERE id=?) AND NOT EXISTS (SELECT 1 FROM archived_routes WHERE id=?)',[$id,$owner,$book,$sheet,$route,seal(['title'=>$tab['title'],'skip'=>$skip,'cursor'=>1]),$route,$route]);
+    if(!$saved->rowCount())throw new InvalidArgumentException('Связка удалена или в архиве');
     audit('sheet_connected',$id);return $id;
 }
 function googleSyncSource(array $s,?callable $http=null): void {
@@ -515,7 +516,7 @@ function googleMutation(string $op): bool {
             if(empty(entity($s['route'],'route')['active']))throw new InvalidArgumentException('Сначала включите связку и сохраните её, затем запустите таблицу');
         }
         // Explicit desired state makes a repeated POST harmless; no import or external send in this request.
-        if((int)$s['active']!==$enabled){sql('UPDATE sheet_sources SET active=?,next_at=0 WHERE id=? AND active>=0 AND route NOT IN (SELECT id FROM deleted_routes)',[$enabled,$s['id']]);audit($enabled?'sheet_enabled':'sheet_paused',$s['id']);}
+        if((int)$s['active']!==$enabled){sql('UPDATE sheet_sources SET active=?,next_at=0 WHERE id=? AND active>=0 AND route NOT IN (SELECT id FROM deleted_routes) AND route NOT IN (SELECT id FROM archived_routes)',[$enabled,$s['id']]);audit($enabled?'sheet_enabled':'sheet_paused',$s['id']);}
     }else throw new InvalidArgumentException('Неизвестное действие Google');return true;
 }
 function googlePersonalSettings(): void {
@@ -547,7 +548,7 @@ function googleSetupPage(): void {
         echo '<details><summary>Управление доступом Google</summary><form method="post">'.csrf().'<input type="hidden" name="op" value="google_begin"><button class="secondary">Подключить Google заново</button></form><form method="post">'.csrf().'<input type="hidden" name="op" value="google_disconnect"><button class="secondary">Отключить Google и остановить мои таблицы</button></form></details>';
     }
     echo '</div>';
-    $sources=isAdmin()?sql('SELECT * FROM sheet_sources WHERE active>=0 AND route NOT IN (SELECT id FROM deleted_routes) ORDER BY rowid DESC'):sql('SELECT * FROM sheet_sources WHERE owner=? AND active>=0 AND route NOT IN (SELECT id FROM deleted_routes) ORDER BY rowid DESC',[$u['id']]);
+    $sources=isAdmin()?sql('SELECT * FROM sheet_sources WHERE active>=0 AND route NOT IN (SELECT id FROM deleted_routes) AND route NOT IN (SELECT id FROM archived_routes) ORDER BY rowid DESC'):sql('SELECT * FROM sheet_sources WHERE owner=? AND active>=0 AND route NOT IN (SELECT id FROM deleted_routes) AND route NOT IN (SELECT id FROM archived_routes) ORDER BY rowid DESC',[$u['id']]);
     foreach($sources as $s){$c=unseal($s['data']);$routeName=ownerOf($s['route'])===$s['owner']?entity($s['route'],'route')['name']:'Связка недоступна';echo '<div class="card"><h2>'.h($c['title']).'</h2><p><a href="https://docs.google.com/spreadsheets/d/'.h($s['spreadsheet']).'/edit#gid='.h($s['sheet']).'" target="_blank" rel="noopener noreferrer">Открыть таблицу ↗</a></p><p>Связка: '.h($routeName).'</p>';
         googleSourceControls($s);if($s['owner']===$u['id']&&ownerOf($s['route'])===$u['id'])googleDetachControl($s);echo '</div>';
     }

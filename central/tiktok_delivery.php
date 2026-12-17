@@ -274,6 +274,7 @@ function tiktokDeliveryTraceCard(): void {
         'duplicate_webhook'=>'Повтор уведомления','test_lead_matched'=>'Получен тестовый лид',
         'probe_only'=>'Только проверка доставки','source_not_found'=>'Источник не найден',
         'ambiguous_source'=>'Найдено несколько источников','source_registering'=>'Подписка ещё не подтверждена',
+        'source_archived'=>'Связка в архиве',
         'app_mismatch'=>'Другое приложение','missing_identifiers'=>'Не хватает идентификаторов',
         'conflicting_identifiers'=>'Идентификаторы противоречат друг другу','queue_full'=>'Очередь источника заполнена',
         'invalid_event'=>'Формат уведомления отклонён','invalid_size'=>'Слишком большой запрос',

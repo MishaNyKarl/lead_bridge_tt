@@ -49,15 +49,20 @@ function requireUser(): array { $u=currentUser();if(!$u)throw new InvalidArgumen
 function isAdmin(): bool {return (currentUser()['role']??'')==='admin';}
 function requireAdmin(): void {if(!isAdmin())throw new InvalidArgumentException('Действие доступно только администратору');}
 function ownerOf(string $id): string {return (string)sql('SELECT owner FROM entities WHERE id=?',[$id])->fetchColumn();}
-function uiEntities(string $kind,bool $includeDeleted=false): array {
+function uiEntities(string $kind,bool $includeDeleted=false,bool $archived=false): array {
     $u=requireUser();$where='kind=?';$args=[$kind];
     if(!isAdmin()){$where.=' AND owner=?';$args[]=$u['id'];}
-    if(!$includeDeleted)$where.=' AND id NOT IN (SELECT id FROM deleted_routes)';
+    if(!$includeDeleted){
+        $where.=' AND id NOT IN (SELECT id FROM deleted_routes)';
+        if($kind==='route')$where.=$archived?' AND id IN (SELECT id FROM archived_routes)':' AND id NOT IN (SELECT id FROM archived_routes)';
+    }
     $r=[];foreach(sql('SELECT id,data FROM entities WHERE '.$where.' ORDER BY rowid DESC',$args) as $row)$r[$row['id']]=unseal($row['data']);return $r;
 }
-function uiEntity(string $id,string $kind): array {
+function uiEntity(string $id,string $kind,bool $includeArchived=false): array {
     $u=requireUser();$q=sql('SELECT data,owner FROM entities WHERE id=? AND kind=? AND id NOT IN (SELECT id FROM deleted_routes)',[$id,$kind])->fetch();
-    if(!$q||(!isAdmin()&&$q['owner']!==$u['id']))throw new InvalidArgumentException('Запись не найдена или недоступна');return unseal($q['data']);
+    if(!$q||(!isAdmin()&&$q['owner']!==$u['id']))throw new InvalidArgumentException('Запись не найдена или недоступна');
+    if($kind==='route'&&!$includeArchived&&routeArchivedAt($id)!=='')throw new InvalidArgumentException('Связка в архиве. Сначала восстановите её.');
+    return unseal($q['data']);
 }
 function leadScope(): array {
     $u=requireUser();return isAdmin()?['1=1',[]]:['route IN (SELECT id FROM entities WHERE kind=\'route\' AND owner=?)',[$u['id']]];

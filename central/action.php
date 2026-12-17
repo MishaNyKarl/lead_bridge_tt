@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.20';
+const BRIDGE_VERSION = '1.20.21';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -13,6 +13,7 @@ function db(): PDO {
     $db->exec('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY,v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS deleted_routes (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS archived_routes (id TEXT PRIMARY KEY REFERENCES entities(id),archived_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY,route TEXT NOT NULL,external_id TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL,snapshot TEXT NOT NULL,click_id TEXT NOT NULL DEFAULT "",partner_id TEXT NOT NULL DEFAULT "",message TEXT NOT NULL DEFAULT "",response TEXT NOT NULL DEFAULT "",created TEXT NOT NULL,updated TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS leads_created ON leads(created);
       CREATE INDEX IF NOT EXISTS leads_state ON leads(state,created);
@@ -60,9 +61,32 @@ function unseal(string $s): array { $b=base64_decode($s,true); if ($b===false) t
 function entities(string $kind): array { $r=[]; foreach(sql('SELECT id,data FROM entities WHERE kind=? ORDER BY rowid DESC',[$kind]) as $v) $r[$v['id']]=unseal($v['data']); return $r; }
 function entity(string $id,string $kind): array { $v=sql('SELECT data FROM entities WHERE id=? AND kind=?',[$id,$kind])->fetchColumn(); if (!$v) throw new InvalidArgumentException('Запись не найдена'); return unseal($v); }
 function routeDeleted(string $id): bool {return (bool)sql('SELECT 1 FROM deleted_routes WHERE id=?',[$id])->fetchColumn();}
+function routeArchivedAt(string $id): string {return (string)sql('SELECT archived_at FROM archived_routes WHERE id=?',[$id])->fetchColumn();}
 function saveEntity(string $id,string $kind,array $a): void {
-    $q=sql('INSERT INTO entities(id,kind,data) SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM deleted_routes WHERE id=?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE entities.kind=excluded.kind',[$id,$kind,seal($a),$id]);
+    $q=sql('INSERT INTO entities(id,kind,data) SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM deleted_routes WHERE id=?)
+        AND NOT EXISTS (SELECT 1 FROM archived_routes WHERE id=?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE entities.kind=excluded.kind',[$id,$kind,seal($a),$id,$id]);
     if(!$q->rowCount()&&routeDeleted($id))throw new InvalidArgumentException('Связка удалена');
+    if(!$q->rowCount()&&routeArchivedAt($id)!=='')throw new InvalidArgumentException('Связка в архиве. Сначала восстановите её.');
+}
+function setRouteArchived(string $id,bool $archive): void {
+    googleSchema();
+    tiktokIntakeSchema();
+    db()->exec('BEGIN IMMEDIATE');
+    try{
+        $route=uiEntity($id,'route',true);
+        $archived=routeArchivedAt($id)!=='';
+        if($archive&&!$archived){
+            if(!empty($route['active']))throw new InvalidArgumentException('Сначала выключите связку в её параметрах.');
+            sql('INSERT INTO archived_routes VALUES(?,?)',[$id,gmdate('c')]);
+            sql('UPDATE sheet_sources SET active=0 WHERE route=? AND active=1',[$id]);
+            sql("UPDATE tiktok_sources SET state='paused' WHERE route=? AND state='active'",[$id]);
+            audit('archive_route',$id);
+        }elseif(!$archive&&$archived){
+            sql('DELETE FROM archived_routes WHERE id=?',[$id]);
+            audit('restore_route',$id);
+        }
+        opsRecheck();db()->exec('COMMIT');
+    }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
 }
 function deleteRoute(string $id): void {
     googleSchema();db()->exec('BEGIN IMMEDIATE');
@@ -144,6 +168,7 @@ function enqueueUnlocked(string $routeId,array $route,array $input): array {
 }
 function leadPreparation(string $routeId,array $route,array $p): array {
     if(routeDeleted($routeId))throw new InvalidArgumentException('Связка удалена');
+    if(routeArchivedAt($routeId)!=='')throw new InvalidArgumentException('Связка в архиве.');
     if(empty($route['active']))throw new InvalidArgumentException('Связка приостановлена');
     $tracker=entity($route['tracker'],'tracker'); $partner=entity($route['partner'],'partner');
     $ip=partnerIpSnapshot($partner,$route,$p);$partnerPayload=$p;if($ip['ip']!=='')$partnerPayload['ip']=$ip['ip'];
@@ -447,7 +472,7 @@ function api(): never {
         try{$r=entity($rid,'route');}catch(Throwable $e){jsonReply(['message'=>'Unauthorized'],401);}
         if(!is_string($secret)||strlen($secret)<32||!hash_equals($r['secret'],$secret))jsonReply(['message'=>'Unauthorized'],401);
         bridgeBackground(ownerOf($rid));
-        if(($a['op']??'')==='check')jsonReply(['status'=>'ok','active'=>!routeDeleted($rid)&&(bool)$r['active'],'route'=>$r['name'],'version'=>BRIDGE_VERSION]);
+        if(($a['op']??'')==='check')jsonReply(['status'=>'ok','active'=>!routeDeleted($rid)&&routeArchivedAt($rid)===''&&(bool)$r['active'],'route'=>$r['name'],'version'=>BRIDGE_VERSION]);
         if(($a['op']??'')==='status') {
             $ids=$a['receipts']??[];if(!is_array($ids)||count($ids)>100)throw new InvalidArgumentException('Up to 100 receipts');$out=[];
             foreach($ids as $id){$l=sql('SELECT * FROM leads WHERE id=? AND route=?',[clean($id,64),$rid])->fetch();if($l)$out[$id]=result($l);}jsonReply(['results'=>$out]);
@@ -530,6 +555,11 @@ function mutate(): void {
         setting('postback_provider_'.$id,$provider);audit('postback_provider_'.$provider,$id);return;
     }
     if($op==='logout'){endPanelSession();redirect('?');}
+    if($op==='archive_route'||$op==='restore_route'){
+        $id=required($_POST,'id',80);
+        setRouteArchived($id,$op==='archive_route');
+        redirect($op==='archive_route'?'?page=route&archive=1':'?page=route&edit='.rawurlencode($id));
+    }
     if($op==='delete_route'){
         if(($_POST['confirm_delete']??'')!=='yes')throw new InvalidArgumentException('Подтвердите удаление связки');
         deleteRoute(required($_POST,'id',80));redirect('?page=route');
@@ -674,6 +704,9 @@ HTML;
       </ol>
       <h3>Проверьте первый реальный лид</h3>
       <p>Проверьте первую заявку в «Журнале лидов». Если она есть в TikTok Leads Center, но её нет в Lead Bridge, передайте администратору Lead ID, Form ID, ID кабинета и время создания. По журналу доставки администратор сверит вебхук, ответ TikTok API и постановку в очередь.</p>
+      <h3>Архив связок и обзор</h3>
+      <p>Откройте выключенную связку и выберите «В архив». Google Sheets и TikTok для этой связки будут на паузе, история останется в журнале. Чтобы вернуть связку, откройте «Связки → Архив связок» и нажмите «Восстановить связку». Для запуска отдельно включите связку и нужные источники.</p>
+      <p>В «Обзоре» следите за очередью, проверками и объёмом по источникам. Цифры за выбранный период ведут в журнал с теми же фильтрами.</p>
       <h3>Подключения отдельной связки</h3>
       <p>Откройте название в разделе «Связки» или в таблице «Подключения по связкам» на странице TikTok. В карточке связки найдите кабинет по названию или Form ID и нажмите «Открыть». Там видны последние уведомления и кнопки управления приёмом.</p>
       <h3>Включите приём из рабочей формы</h3>
@@ -772,8 +805,12 @@ function panel(): void {
     if($auth&&$page==='users'&&!isAdmin()){http_response_code(403);echo 'Доступ запрещён';return;}
     if(!isset($titles[$page]))$page='overview';
     if($auth){try{
-        if(in_array($page,['tracker','partner','route'])&&!empty($_GET['edit']))uiEntity(clean($_GET['edit'],80),$page);
+        if(in_array($page,['tracker','partner','route'])&&!empty($_GET['edit']))uiEntity(clean($_GET['edit'],80),$page,$page==='route');
         if($page==='leads'&&!empty($_GET['id']))uiLead(clean($_GET['id'],64));
+        if($page==='leads'&&!empty($_GET['route'])){
+            $routeOwner=sql("SELECT owner FROM entities WHERE id=? AND kind='route'",[clean($_GET['route'],80)])->fetchColumn();
+            if(!$routeOwner||(!isAdmin()&&$routeOwner!==requireUser()['id']))throw new InvalidArgumentException('Связка недоступна');
+        }
         if($page==='setup'&&!empty($_GET['route'])){uiEntity(clean($_GET['route'],80),'route');if(ownerOf($_GET['route'])!==requireUser()['id'])throw new InvalidArgumentException('Подключение выполняет владелец связки');}
     }catch(InvalidArgumentException $e){http_response_code(404);echo 'Запись не найдена или недоступна';return;}}
 
@@ -843,27 +880,55 @@ function panel(): void {
     <main><div class="top"><div><h1><?=h($titles[$page])?></h1><div class="muted"><?=h(currentUser()['name'])?> · <?=isAdmin()?'Администратор':'Баер'?></div></div><form method="post"><?=csrf()?><input type="hidden" name="op" value="logout"><button class="secondary">Выйти</button></form></div>
     <?php if($error)echo '<div class="error">'.h($error).'</div>';if($notice)echo '<div class="success">'.h($notice).'</div>';
     googleSyncAlert(requireUser()['id']);
-    queueMonitorPanel($page==='overview',queueMonitorSnapshot(requireUser()));
+    $queueSnapshot=queueMonitorSnapshot(requireUser());
+    if($page!=='overview')queueMonitorPanel(false,$queueSnapshot);
     if($page==='overview'){
-        overviewPanel();
+        overviewPanel($queueSnapshot);
     }elseif(in_array($page,['tracker','partner','route'],true)){
-        $all=uiEntities($page);$edit=clean($_GET['edit']??'',80);$v=$edit?($all[$edit]??[]):[];$form=isset($_GET['new'])||$edit!=='';
-        if(!$form){
+        $edit=clean($_GET['edit']??'',80);
+        $inArchive=$page==='route'&&($_GET['archive']??'')==='1'&&$edit===''&&!isset($_GET['new']);
+        $archivedAt=$page==='route'&&$edit!==''?routeArchivedAt($edit):'';
+        $v=$edit!==''?uiEntity($edit,$page,$archivedAt!==''):[];
+        $form=isset($_GET['new'])||$edit!=='';
+        if($archivedAt!==''){
+            echo '<section class="card"><a href="?page=route&amp;archive=1">← Архив связок</a><h2>'.h($v['name']).'</h2>';
+            echo '<p><span class="badge">В архиве</span> '.h(displayDate($archivedAt)).'</p>';
+            echo '<p>Связка вернётся в список выключенной. Для запуска снова включите связку и нужные источники.</p>';
+            echo '<div class="actions"><form method="post">'.csrf().'<input type="hidden" name="op" value="restore_route"><input type="hidden" name="id" value="'.h($edit).'"><button>Восстановить связку</button></form>';
+            echo '<a class="button secondary" href="?page=leads&amp;route='.rawurlencode($edit).'">Открыть журнал лидов</a></div></section>';
+        }elseif(!$form){
+            $all=uiEntities($page,false,$inArchive);
             $showOwner=isAdmin();$all=sortedEntities($all,$page,$showOwner);$sortColumns=$showOwner?['name','owner','description']:['name','description'];
-            echo '<div class="actions" style="margin-bottom:20px"><a class="button" href="?page='.$page.'&new=1">Добавить</a></div><div class="card scroll"><table><tr>'.sortHeading('name','Название',$sortColumns).($showOwner?sortHeading('owner','Пользователь',$sortColumns):'').sortHeading('description','Параметры',$sortColumns).'<th><span class="sr-only">Настройки</span></th></tr>';
-            foreach($all as $id=>$e){
-                $desc=entityDescription($page,$e,$id,$showOwner);
-                $name=$page==='route'?'<a href="'.h(tiktokRouteUrl($id)).'">'.h($e['name']).'</a>':h($e['name']);
-                echo '<tr><td>'.$name.'</td>'.($showOwner?'<td>'.h(buyerLogin(ownerOf($id))).'</td>':'').'<td>'.h($desc).'</td><td><div class="row-actions">'.($page==='route'?routeCopyButton($id,$e['name']):'').'<a class="settings-link" aria-label="Настроить '.h($e['name']).'" title="Настроить" href="?page='.$page.'&edit='.h($id).'">'.uiIcon('settings').'</a></div></td></tr>';
+            echo '<div class="actions" style="margin-bottom:20px">';
+            if($inArchive)echo '<a class="button secondary" href="?page=route">← Все связки</a>';
+            else{
+                echo '<a class="button" href="?page='.$page.'&new=1">Добавить</a>';
+                if($page==='route')echo '<a class="button secondary" href="?page=route&amp;archive=1">Архив связок</a>';
             }
-            if(!$all)echo '<tr><td colspan="'.($showOwner?4:3).'" class="muted">Пока нет записей</td></tr>';
+            echo '</div><div class="card scroll">'.($inArchive?'<h2>Архив связок</h2>':'').'<table><tr>'.sortHeading('name','Название',$sortColumns).($showOwner?sortHeading('owner','Пользователь',$sortColumns):'');
+            echo $inArchive?'<th scope="col">Дата архивации</th></tr>':sortHeading('description','Параметры',$sortColumns).'<th><span class="sr-only">Настройки</span></th></tr>';
+            foreach($all as $id=>$e){
+                $desc=$inArchive?'В архиве с '.displayDate(routeArchivedAt($id)):entityDescription($page,$e,$id,$showOwner);
+                $name=$page==='route'?'<a href="'.h($inArchive?'?page=route&edit='.rawurlencode($id):tiktokRouteUrl($id)).'">'.h($e['name']).'</a>':h($e['name']);
+                echo '<tr><td>'.$name.'</td>'.($showOwner?'<td>'.h(buyerLogin(ownerOf($id))).'</td>':'').'<td>'.h($desc).'</td>';
+                if(!$inArchive){
+                    echo '<td><div class="row-actions">'.($page==='route'?routeCopyButton($id,$e['name']):'').'<a class="settings-link" aria-label="Настроить '.h($e['name']).'" title="Настроить" href="?page='.$page.'&edit='.h($id).'">'.uiIcon('settings').'</a></div></td>';
+                }
+                echo '</tr>';
+            }
+            if(!$all)echo '<tr><td colspan="'.(2+(int)$showOwner+(int)!$inArchive).'" class="muted">'.($inArchive?'Архив пока пуст':'Пока нет записей').'</td></tr>';
             echo '</table></div>';
         }
         else{
             $compactRoute=$page==='route'&&$edit!=='';
             if($compactRoute){
                 $active=!empty($v['active']);
-                echo '<div class="card"><a href="?page=route">← Все связки</a><h2>'.h($v['name']).'</h2><p>'.($active?'Связка активна':'Связка выключена. Включите её в «Параметрах связки».').'</p></div>';
+                echo '<div class="card"><a href="?page=route">← Все связки</a><h2>'.h($v['name']).'</h2><p>'.($active?'Связка активна':'Связка выключена. Включите её в «Параметрах связки».').'</p>';
+                if(!$active){
+                    echo '<details><summary>В архив</summary><p>Приём из TikTok и Google Sheets будет на паузе. Принятые заявки продолжат обработку, история сохранится.</p>';
+                    echo '<form method="post">'.csrf().'<input type="hidden" name="op" value="archive_route"><input type="hidden" name="id" value="'.h($edit).'"><button class="secondary">Архивировать связку</button></form></details>';
+                }
+                echo '</div>';
                 tiktokRouteCard($edit,$active);
                 echo '<div class="card">';
                 googleRouteControls($edit);
@@ -905,9 +970,21 @@ function panel(): void {
                 if(in_array($l['state'],['binom_review','partner_review'])){echo '<div class="card"><h2>Действие после сверки</h2><p>При таймауте сервис мог принять запрос. Сначала проверьте трекер и партнёрку.</p><form method="post">'.csrf().'<input type="hidden" name="op" value="reconcile"><input type="hidden" name="id" value="'.h($id).'">';$choices=['sent'=>'ПП уже приняла — указать номер заявки','resume'=>'Заявки в ПП нет — отправить с проверенным clickid'];if($l['state']==='binom_review')$choices['requeue']='Клика и заявки точно нет — начать заново';options('decision','Результат проверки',$choices);input('reference','Номер заявки или проверенный clickid','','text',false);echo '<label><input type="checkbox" name="verified" value="yes" required>Я сверил результат в трекере и ПП</label><button>Применить</button></form></div>';}}
         }else{$filter=clean($_GET['state']??'',40);$offset=max(0,(int)($_GET['offset']??0));
             $owner=isAdmin()?clean($_GET['owner']??'',80):'';
-            $ownerQuery=$owner!==''?'&owner='.rawurlencode($owner):'';$sortQuery=sortQuery();
+            $routes=uiEntities('route',true);
+            $route=clean($_GET['route']??'',80);
+            $days=in_array($_GET['days']??null,['1','7','30','90'],true)?(int)$_GET['days']:null;
+            $sourceFilter=$_GET['source']??'';
+            if(!is_string($sourceFilter)||!isset(leadSourceLabels()[$sourceFilter]))$sourceFilter='';
+            $period=$days===null?null:overviewPeriod($days);
+            $scopeQuery=http_build_query(array_filter(['owner'=>$owner,'route'=>$route,'days'=>$days,'source'=>$sourceFilter]));
+            $ownerQuery=$scopeQuery!==''?'&'.$scopeQuery:'';$sortQuery=sortQuery();
+            $filterLabels=[];
+            if($route!=='')$filterLabels[]=$routes[$route]['name'];
+            if($sourceFilter!=='')$filterLabels[]=leadSourceLabels()[$sourceFilter];
+            if($period!==null)$filterLabels[]=$period[0]->format('d.m.Y').' — '.$period[1]->format('d.m.Y');
+            if($filterLabels)echo '<div class="card"><strong>'.h(implode(' · ',$filterLabels)).'</strong> · <a href="?page=leads">Сбросить фильтры</a></div>';
             if(isAdmin()){
-                echo '<form method="get" class="card"><input type="hidden" name="page" value="leads"><input type="hidden" name="state" value="'.h($filter).'"><label>Пользователь<select name="owner" data-user-filter><option value="">Все пользователи</option>';
+                echo '<form method="get" class="card"><input type="hidden" name="page" value="leads"><input type="hidden" name="state" value="'.h($filter).'"><input type="hidden" name="route" value="'.h($route).'"><input type="hidden" name="days" value="'.h($days).'"><input type="hidden" name="source" value="'.h($sourceFilter).'"><label>Пользователь<select name="owner" data-user-filter><option value="">Все пользователи</option>';
                 $users=accountOptions();
                 if($owner!==''&&!isset($users[$owner]))echo '<option value="'.h($owner).'" selected>Пользователь не найден</option>';
                 foreach($users as $uid=>$label)echo '<option value="'.h($uid).'" '.($owner===$uid?'selected':'').'>'.h($label).'</option>';
@@ -924,21 +1001,14 @@ function panel(): void {
             $where=$filter==='review'?"WHERE state IN ('binom_review','partner_review')":($filter==='sent'?"WHERE state='sent'":'');
             [$scope,$params]=leadScope();
             if($owner!==''){$scope.=" AND route IN (SELECT id FROM entities WHERE kind='route' AND owner=?)";$params[]=$owner;}
+            if($route!==''){$scope.=' AND l.route=?';$params[]=$route;}
+            if($period!==null){$scope.=' AND l.created>=? AND l.created<?';array_push($params,...overviewDateBounds($period));}
+            $sourceSql=leadSourceSql();
+            if($sourceFilter!==''){$scope.=" AND ($sourceSql)=?";$params[]=$sourceFilter;}
             $where.=($where?' AND ':'WHERE ').$scope;
-            $routes=uiEntities('route',true);
-            tiktokIntakeSchema();
-            // The TikTok worker records `queued` atomically with the lead insert. A duplicate
-            // notification must not change the source of a lead already received via Sheets.
-            // Start with sources so SQLite looks up the inbox by its (source, lead) key.
-            manualImportSchema();
-            $rows=sql("SELECT leads.*, EXISTS (SELECT 1 FROM manual_import_leads m WHERE m.lead=leads.id) AS from_manual_import, EXISTS (
-                SELECT 1 FROM tiktok_sources s CROSS JOIN tiktok_inbox i
-                WHERE s.route=leads.route AND i.source=s.id AND i.lead=leads.external_id AND i.state='queued'
-            ) AS from_tiktok_api FROM leads ".$where.' ORDER BY '.leadOrder($routes).' LIMIT 50 OFFSET '.$offset,$params)->fetchAll();
+            $rows=sql("SELECT l.*, $sourceSql AS source FROM leads l ".$where.' ORDER BY '.leadOrder($routes).' LIMIT 50 OFFSET '.$offset,$params)->fetchAll();
             foreach($rows as $l){
-                $source=$l['from_manual_import']?'<span class="badge">Ручное закидывание</span>':($l['from_tiktok_api']
-                    ?'<span class="badge source-tiktok">TikTok API</span>'
-                    :'<span class="badge source-sheets">Google Sheets</span>');
+                $source=leadSourceBadge($l['source']);
                 echo '<tr><td>'.h(displayDate($l['created'])).'</td><td><a href="?page=leads&id='.h($l['id']).'">'.h($l['external_id']).'</a></td><td>'.$source.'</td><td>'.h($routes[$l['route']]['name']??$l['route']).'</td><td><span class="badge '.($l['state']==='sent'?'good':(str_contains($l['state'],'review')?'warn':'')).'">'.h($l['state']).'</span></td><td>'.h($l['click_id']).'</td></tr>';
             }
             if(!$rows)echo '<tr><td colspan="6" class="muted">Лидов пока нет</td></tr>';

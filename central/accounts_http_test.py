@@ -32,12 +32,12 @@ setting('tiktok_account_aliases_buyer_a',seal(['7654256692209008661'=>'Klan Nort
 saveEntity('tracker_other','tracker',entity('tracker_a','tracker'));
 saveEntity('partner_other','partner',entity('partner_a','partner'));
 saveEntity('route_other','route',array_replace(entity('route_a','route'),[
- 'name'=>'ROUTE_OTHER','tracker'=>'tracker_other','partner'=>'partner_other'
+ 'name'=>'ROUTE_OTHER','tracker'=>'tracker_other','partner'=>'partner_other','active'=>false
 ]));
 sql("UPDATE entities SET owner='buyer_a' WHERE id IN ('tracker_other','partner_other','route_other')");
 sql("INSERT INTO tiktok_sources(id,app,owner,advertiser,form,library,route,name_field,phone_field,state,subscription) VALUES
   (91,'123','buyer_a','91','9000000000000000091','','route_a','name','phone_number','active','991'),
-  (92,'123','buyer_a','92','9000000000000000092','','route_other','name','phone_number','prepared',''),
+  (92,'123','buyer_a','92','9000000000000000092','','route_other','name','phone_number','active','993'),
   (93,'123','buyer_b','93','9000000000000000093','','route_b','name','phone_number','paused','992')");
 ''',encoding='utf8')
 subprocess.run(['php',str(fixture),str(root/'action.php')],env=env,check=True)
@@ -140,6 +140,41 @@ try:
  status,detail=a.req('?page=route&edit=route_a&tiktok_source=91',data=dict(csrf=a.csrf,op='tiktok_intake_pause',intake_source=91))
  assert_ok(status==200 and 'id="route-tiktok-source"' in detail and 'value="tiktok_intake_enable"' in detail,
            'pausing a source returns to its route with the saved status')
+ assert_ok('Сначала выключите связку' in a.post(op='archive_route',id='route_a')[1],'archive refuses to take a live route offline')
+ assert_ok('недоступна' in b.post(op='archive_route',id='route_other')[1],'buyer cannot archive another owner’s route')
+ with sqlite3.connect(work/'bridge.sqlite') as archive_db:
+  archive_db.execute("INSERT INTO sheet_sources(id,owner,spreadsheet,sheet,route,data,active) VALUES('archive-sheet','buyer_a','archive-book','1','route_other','unused',1)")
+  archive_db.execute("""INSERT INTO leads(id,route,external_id,fingerprint,state,payload,snapshot,created,updated)
+                     VALUES('archive-history','route_other','333333333','f','sent','unused','unused',?,?)""",
+                     (time.strftime('%Y-%m-%dT%H:%M:%S+00:00',time.gmtime(time.time()-1)),)*2)
+ status,archive=a.post(op='archive_route',id='route_other')
+ assert_ok(status==200 and 'Архив связок' in archive and 'ROUTE_OTHER' in archive and 'ROUTE_OTHER' not in a.req('?page=route')[1],
+           'disabled route moves out of default list into its owner’s archive')
+ assert_ok('ROUTE_OTHER' not in b.req('?page=route&archive=1')[1] and 'edit=route_other#route-tiktok' not in a.req('?page=tiktok')[1],
+           'archive does not expose another owner or include archived routes in TikTok')
+ with sqlite3.connect(work/'bridge.sqlite') as archive_db:
+  assert_ok(archive_db.execute("SELECT active FROM sheet_sources WHERE id='archive-sheet'").fetchone()==(0,)
+            and archive_db.execute('SELECT state FROM tiktok_sources WHERE id=92').fetchone()==('paused',),
+            'archiving pauses both sources')
+ archived_event=json.dumps({'lead_id':'7000000000000000000','advertiser_id':'92','page_id':'9000000000000000092'}).encode()
+ assert_ok(webhook.req(data=archived_event,headers=headers)[0]==200,'archived webhook is acknowledged without accepting more leads')
+ with sqlite3.connect(work/'bridge.sqlite') as archive_db:
+  assert_ok(archive_db.execute("SELECT count(*) FROM tiktok_inbox WHERE source=92").fetchone()==(0,),
+            'no inbox item for an archived webhook')
+ assert_ok('333333333' in a.req('?page=leads&route=route_other&days=7&source=sheets')[1]
+           and '333333333' not in a.req('?page=leads&route=route_other&days=7&source=tiktok')[1],
+           'archive preserves journal history and source and period filters use the same classification')
+ assert_ok(b.req('?page=leads&route=route_other')[0]==404,'journal route filter cannot expose other buyers')
+ assert_ok('Восстановить связку' in a.req('?page=route&edit=route_other')[1]
+           and 'недоступна' in b.post(op='restore_route',id='route_other')[1],'only route owner or admin can restore')
+ assert_ok('Связка выключена' in a.post(op='restore_route',id='route_other')[1]
+           and 'ROUTE_OTHER' not in a.req('?page=route&archive=1')[1],'restore keeps intake disabled')
+ with sqlite3.connect(work/'bridge.sqlite') as archive_db:
+  assert_ok(archive_db.execute("SELECT active FROM sheet_sources WHERE id='archive-sheet'").fetchone()==(0,)
+            and archive_db.execute('SELECT state FROM tiktok_sources WHERE id=92').fetchone()==('paused',),
+            'restoring does not restart sources')
+  archive_db.execute("DELETE FROM sheet_sources WHERE id='archive-sheet'")
+  archive_db.execute("DELETE FROM leads WHERE id='archive-history'")
  # Persistent session cookie and private storage survive inactivity and server restart.
  assert_ok(any('Max-Age=2592000' in v and 'secure' in v.lower() and 'httponly' in v.lower() and 'SameSite=Strict' in v for v in a.cookies),'persistent secure cookie has 30-day lifetime')
  saved_cookie=a.cookie

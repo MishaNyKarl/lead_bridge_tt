@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.18';
+const BRIDGE_VERSION = '1.20.19';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -20,6 +20,8 @@ function db(): PDO {
       CREATE INDEX IF NOT EXISTS leads_external ON leads(external_id);
       CREATE INDEX IF NOT EXISTS leads_click_route ON leads(route,click_id);
       CREATE INDEX IF NOT EXISTS leads_click ON leads(click_id);
+      CREATE TABLE IF NOT EXISTS queue_tiktok_limits (app TEXT NOT NULL,owner TEXT NOT NULL,seen INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS queue_tiktok_limits_recent ON queue_tiktok_limits(seen,app,owner);
       CREATE TABLE IF NOT EXISTS postback_conflicts (id INTEGER PRIMARY KEY,partner TEXT NOT NULL,data TEXT NOT NULL,created TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS partner_status (lead TEXT PRIMARY KEY,status TEXT NOT NULL,partner_lead_id TEXT NOT NULL,updated TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS partner_events (id INTEGER PRIMARY KEY,lead TEXT NOT NULL,status TEXT NOT NULL,received TEXT NOT NULL,applied INTEGER NOT NULL);
@@ -76,6 +78,7 @@ require_once __DIR__.'/accounts.php'; // __ACCOUNTS_MODULE__
 require_once __DIR__.'/opsvault.php'; // __OPSVAULT_MODULE__
 require_once __DIR__.'/ui.php'; // __UI_MODULE__
 require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__
+require_once __DIR__.'/queue_monitor.php'; // __QUEUE_MONITOR_MODULE__
 require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
 require_once __DIR__.'/aff1.php'; // __AFF1_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
@@ -686,6 +689,8 @@ HTML;
       <p>Если общая форма видна, но кабинет лида не подтверждён, откройте причину в карточке источника. Для проверки объявления TikTok может потребовать разрешение на чтение объявлений. Повтор одного Lead ID в прямом источнике и Google Sheets не отправляет заявку дважды.</p>
       <p>Обратный статус партнёрки виден в журнале. Из прямого источника мост пока не отправляет статусы обратно в TikTok.</p>
     </section>
+    <h3>Мониторинг очереди</h3>
+    <p>В «Обзор → Мониторинг очереди» видно, сколько лидов ждут приёма и отправки, сколько сверок уже пора выполнить и были ли ответы TikTok о лимитах за последние 30 минут. При ожидании от 5 минут или ограничении TikTok панель покажет предупреждение. Данные обновляются каждые 30 секунд в открытой вкладке.</p>
   </div>
 </dialog>
 HTML;
@@ -722,6 +727,13 @@ function panel(): void {
     if(($_GET['google']??'')==='sync_status'&&$_SERVER['REQUEST_METHOD']==='GET'){
         if(!$auth)jsonReply(['status'=>'unavailable'],http_response_code()>=400?http_response_code():401);
         jsonReply(['affected'=>googleSyncIssueCount(requireUser()['id'])]);
+    }
+    if(($_GET['monitor']??'')==='queue'&&$_SERVER['REQUEST_METHOD']==='GET'){
+        header('Cache-Control: no-store');
+        if(!$auth)jsonReply(['status'=>'unavailable'],http_response_code()>=400?http_response_code():401);
+        $snapshot=queueMonitorSnapshot(requireUser());
+        if($snapshot===null)jsonReply(['status'=>'unavailable'],503);
+        jsonReply($snapshot);
     }
     if(($_GET['google']??'')==='finish'){
         if($auth){
@@ -825,6 +837,7 @@ function panel(): void {
     <main><div class="top"><div><h1><?=h($titles[$page])?></h1><div class="muted"><?=h(currentUser()['name'])?> · <?=isAdmin()?'Администратор':'Баер'?></div></div><form method="post"><?=csrf()?><input type="hidden" name="op" value="logout"><button class="secondary">Выйти</button></form></div>
     <?php if($error)echo '<div class="error">'.h($error).'</div>';if($notice)echo '<div class="success">'.h($notice).'</div>';
     googleSyncAlert(requireUser()['id']);
+    queueMonitorPanel($page==='overview',queueMonitorSnapshot(requireUser()));
     if($page==='overview'){
         overviewPanel();
     }elseif(in_array($page,['tracker','partner','route'],true)){

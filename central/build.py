@@ -23,6 +23,7 @@ source=source.replace("require_once __DIR__.'/opsvault.php'; // __OPSVAULT_MODUL
 source=source.replace("require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__",(root/'partner_poll.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/aff1.php'; // __AFF1_MODULE__",(root/'aff1.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__",(root/'overview.php').read_text(encoding='utf-8').removeprefix('<?php'))
+source=source.replace("require_once __DIR__.'/queue_monitor.php'; // __QUEUE_MONITOR_MODULE__",(root/'queue_monitor.php').read_text(encoding='utf-8').removeprefix('<?php'))
 source=source.replace("require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__",(root/'google_sheets.php').read_text(encoding='utf-8').removeprefix('<?php'))
 manual_import=(root/'manual_import.php').read_text(encoding='utf-8').removeprefix('<?php')
 parser=base64.b64encode((root/'manual_xlsx.py').read_bytes()).decode('ascii')

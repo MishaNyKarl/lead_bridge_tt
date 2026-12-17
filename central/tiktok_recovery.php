@@ -279,6 +279,7 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null,bool $parallel=f
             $requestId=$doc['request_id']??$response['request_id']??null;
             $metrics=['http'=>$response['code'],'provider_code'=>$doc['code']??null,
                 'api_request_id'=>$requestId===$token?null:$requestId];
+            queueMonitorTikTokLimit($source['app'],$source['owner'],$metrics['http'],$metrics['provider_code']);
             try{
                 if($response['error']||$response['code']!==200||is_array($doc)){
                     throw new InvalidArgumentException('TikTok не подтвердил загрузку выгрузки.');

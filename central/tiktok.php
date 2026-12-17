@@ -14,6 +14,7 @@ function tiktokScopes(mixed $value): ?array {
 function tiktokJournal(string $url,?array $body,array $headers,array $response,mixed $data,string $outcome,int $started,array $context=[]): void {
     if(isset($context['delivery_source'])){
         $source=$context['delivery_source'];
+        queueMonitorTikTokLimit($source['app']??'',$source['owner']??'',$response['code']??null,$data['code']??null);
         $path=parse_url($url,PHP_URL_PATH);
         $operation=$path==='/open_api/v1.3/ad/get/'?'ad_check':
             (str_contains($url,'&library_id=')?'library_lead_read':'advertiser_lead_read');
@@ -45,7 +46,10 @@ function tiktokJournal(string $url,?array $body,array $headers,array $response,m
             if(tiktokId($query[$key]??null))$event[$key]=$query[$key];
         }
         $app=$body['app_id']??tiktokConfig()['app_id']??null;
-        if(tiktokId($app))$event['app_id']=$app;
+        if(tiktokId($app)){
+            $event['app_id']=$app;
+            queueMonitorTikTokLimit($app,$user['id'],$response['code']??null,$data['code']??null);
+        }
         if(!empty($response['code']))$event['http']=(int)$response['code'];
         if(is_int($data['code']??null))$event['code']=$data['code'];
         $requestId=$data['request_id']??null;

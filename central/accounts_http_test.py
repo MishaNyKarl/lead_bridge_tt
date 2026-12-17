@@ -92,6 +92,12 @@ try:
            'malformed signature is rejected')
  missing=event.replace(b'7714724138950328584',b'7714724138950328580')
  assert_ok(webhook.req(data=missing,headers=headers)[0]==503,'a webhook without a matching source is not acknowledged')
+ assert_ok(Client().req('?monitor=queue')[0]==401,'queue monitor requires authentication')
+ status,body=a.req('?monitor=queue&owner=buyer_b')
+ assert_ok(status==200 and json.loads(body)['queues']['intake']['count']==1 and '7715740789908865301' not in body,
+           'queue monitor ignores other owner selection and exposes only aggregates')
+ assert_ok(json.loads(b.req('?monitor=queue&owner=buyer_a')[1])['queues']['intake']['count']==0,
+           'queue monitor hides other owners’ inboxes')
 
  trace=admin.req('?page=tiktok&delivery_lead=7715740789908865301')[1]
  assert_ok('Уведомление принято' in trace and 'a69d6b351a5ed22a-FRA' in trace and 'PRIVATE_CONTACT' not in trace,

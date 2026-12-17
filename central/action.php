@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.16';
+const BRIDGE_VERSION = '1.20.17';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -335,11 +335,12 @@ function processLead(string $id,?callable $http=null): void {
 }
 function worker(bool $once=false): void {
     $lock=fopen(home().'/worker.lock','c');if(!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('Worker already running');
+    $recoveryWorkers=[];
     // A previous process may have died after the remote service accepted its request.
     sql("UPDATE leads SET state=CASE WHEN state='partner_pending' THEN 'partner_review' ELSE 'binom_review' END,message='Процесс прервался. Сверьте результат перед повтором',updated=? WHERE state IN ('binom_pending','partner_pending')",[gmdate('c')]);
-    do {setting('worker_heartbeat',(string)time());$ids=sql("SELECT l.id FROM leads l WHERE l.state IN ('queued','click_ready')
+    do {$parallelRecovery=!$once&&tiktokRecoveryProcesses($recoveryWorkers);setting('worker_heartbeat',(string)time());$ids=sql("SELECT l.id FROM leads l WHERE l.state IN ('queued','click_ready')
             AND NOT EXISTS (SELECT 1 FROM aff1_wait w WHERE w.lead=l.id AND w.next_at>?)
-            ORDER BY l.created LIMIT 20",[time()])->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick();if(!$once)sleep(2);}while(!$once);
+            ORDER BY l.created LIMIT 20",[time()])->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick(!$parallelRecovery);if(!$once)sleep(2);}while(!$once);
 }
 function postbackKey(string $rid,array $route): string {
     return hash_hmac('sha256','lemonad-postback|'.$rid.'|'.$route['secret'],file_get_contents(home().'/master.key'));
@@ -976,7 +977,7 @@ function main(): void {
             if(!is_dir(home()))mkdir(home(),0700,true);if(!is_file(home().'/master.key'))file_put_contents(home().'/master.key',random_bytes(32));
             if(setting('password')||sql('SELECT count(*) FROM users')->fetchColumn())throw new RuntimeException('Already initialized');$p=getenv('BRIDGE_ADMIN_PASSWORD');if(!$p||strlen($p)<14)throw new RuntimeException('Provide BRIDGE_ADMIN_PASSWORD, 14+ characters');
             setting('password',password_hash($p,PASSWORD_DEFAULT));setting('session_epoch',bin2hex(random_bytes(16)));setting('base_url',rtrim(publicUrl(getenv('BRIDGE_URL')?:''),'/'));migrateAccounts();echo "Initialized\n";
-        }elseif($cmd==='migrate'){migrateAccounts();migrateBuyerLogins();echo "Accounts ready\n";}elseif($cmd==='worker'){worker(in_array('--once',$argv,true));}else{fwrite(STDERR,"Commands: init, worker [--once]\n");exit(1);}return;
+        }elseif($cmd==='migrate'){migrateAccounts();migrateBuyerLogins();echo "Accounts ready\n";}elseif($cmd==='worker'){worker(in_array('--once',$argv,true));}elseif($cmd==='tiktok-recovery-worker'){tiktokRecoveryWorker((int)($argv[2]??0));}else{fwrite(STDERR,"Commands: init, worker [--once]\n");exit(1);}return;
     }
     $GLOBALS['bridge_nonce']=base64_encode(random_bytes(18));
     header('Cache-Control: no-store, private');header('X-Content-Type-Options: nosniff');header('Referrer-Policy: no-referrer');header("Content-Security-Policy: default-src 'none'; script-src 'nonce-{$GLOBALS['bridge_nonce']}'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'self' https://portalwiki.world; frame-ancestors 'none'; base-uri 'none'");header('X-Frame-Options: DENY');

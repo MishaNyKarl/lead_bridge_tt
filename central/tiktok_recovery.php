@@ -1,12 +1,89 @@
 <?php
 const TIKTOK_RECOVERY_INTERVAL=1800;
+const TIKTOK_RECOVERY_WORKERS=3;
+const TIKTOK_RECOVERY_SPACING_MS=500;
 
 function tiktokRecoverySchema(): void {
     db()->exec("CREATE TABLE IF NOT EXISTS tiktok_recovery (
         source INTEGER PRIMARY KEY REFERENCES tiktok_sources(id), next_at INTEGER NOT NULL,
         revision TEXT NOT NULL, started INTEGER NOT NULL, task TEXT NOT NULL DEFAULT '',
         format TEXT NOT NULL DEFAULT ''
-    )");
+    );
+    CREATE TABLE IF NOT EXISTS tiktok_recovery_budget (
+        app TEXT PRIMARY KEY, next_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tiktok_recovery_candidate (
+        source INTEGER NOT NULL, lead TEXT NOT NULL, expires INTEGER NOT NULL,
+        data TEXT NOT NULL, PRIMARY KEY(source,lead)
+    );
+    CREATE INDEX IF NOT EXISTS tiktok_candidate_expiry ON tiktok_recovery_candidate(expires)");
+}
+
+function tiktokRecoverySchedule(int $source,string $revision,int $due,string $task='',string $format='',int $started=0): void {
+    sql('INSERT INTO tiktok_recovery VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
+        next_at=excluded.next_at,revision=excluded.revision,started=excluded.started,task=excluded.task,format=excluded.format',
+        [$source,$due,$revision,$started,$task,$format]);
+}
+
+function tiktokRecoveryBudget(string $app,int $next): void {
+    sql('INSERT INTO tiktok_recovery_budget VALUES(?,?) ON CONFLICT(app) DO UPDATE SET next_ms=MAX(next_ms,excluded.next_ms)',
+        [$app,$next]);
+}
+
+function tiktokRecoveryClaim(array $config,int $since,int $now,?int $clockMs): array|false {
+    // All workers reserve a source and an application-wide request slot before releasing the SQLite lock.
+    db()->exec('BEGIN IMMEDIATE');
+    try{
+        if($clockMs!==null&&(int)sql('SELECT next_ms FROM tiktok_recovery_budget WHERE app=?',[$config['app_id']])->fetchColumn()>$clockMs){
+            db()->exec('COMMIT');
+            return false;
+        }
+        $source=sql("SELECT s.*,r.task,r.format,r.started AS export_started,
+            COALESCE(r.next_at,?+(s.id % 120)) AS due FROM tiktok_sources s
+            JOIN entities e ON e.id=s.route AND e.owner=s.owner
+            JOIN users u ON u.id=s.owner AND u.active=1
+            LEFT JOIN tiktok_recovery r ON r.source=s.id AND r.revision=?
+            WHERE s.app=? AND s.state='active' AND s.subscription<>'' AND due<=CAST(? AS INTEGER)
+              AND s.route NOT IN (SELECT id FROM deleted_routes)
+            ORDER BY COALESCE(r.task,'')='',due,s.id LIMIT 1",[$since,$config['revision'],$config['app_id'],$now])->fetch();
+        if($source){
+            // An unanswered create must wait for the next cycle. Reads can keep the existing task ID after a reboot.
+            $read=!empty($source['task'])&&(int)$source['export_started']+480>=$now;
+            $source['claim_until']=$now+($read?120:TIKTOK_RECOVERY_INTERVAL);
+            tiktokRecoverySchedule((int)$source['id'],$config['revision'],$source['claim_until'],
+                $read?$source['task']:'',$read?$source['format']:'',$read?(int)$source['export_started']:0);
+            if($clockMs!==null)tiktokRecoveryBudget($config['app_id'],$clockMs+TIKTOK_RECOVERY_SPACING_MS);
+        }
+        db()->exec('COMMIT');
+        return $source;
+    }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
+}
+
+function tiktokRecoveryRetryDelay(array $diagnostic): int {
+    $code=$diagnostic['code']??null;
+    $http=$diagnostic['http']??null;
+    if($code===40133)return 60;
+    if(in_array($code,[40016,40100],true)||$http===429)return 300;
+    if($http===0||$http>=500)return 15;
+    return 0;
+}
+
+function tiktokRecoveryRetry(array $config,array $source,string $stage,array $diagnostic,int $now,callable $save): bool {
+    $delay=tiktokRecoveryRetryDelay($diagnostic);
+    if(!$delay)return false;
+    if($delay===300)tiktokRecoveryBudget($config['app_id'],($now+$delay)*1000);
+    $task=$source['task']??'';
+    $started=(int)($source['export_started']??0);
+    if($task!==''&&$now+$delay<=$started+480){
+        $save($now+$delay,$task,$source['format'],$started);
+        return true;
+    }
+    // A throttled create was explicitly rejected. Leave uncertain creates at their reserved time.
+    if($delay>=60&&$stage==='create'){
+        $save($now+$delay);
+        return true;
+    }
+    return false;
 }
 
 function tiktokRecoveryCsvFiles(string $body,string $format): array {
@@ -93,16 +170,27 @@ function tiktokRecoveryExactPayload(array $source,array $row): array {
     ]);
 }
 
+function tiktokRecoveryEvidence(array $source): ?array {
+    $stored=sql('SELECT data FROM tiktok_recovery_candidate WHERE source=? AND lead=? AND expires>?',[$source['id'],$source['lead'],time()])->fetchColumn();
+    if(!$stored)return null;
+    $candidate=unseal($stored);
+    if($candidate['name_field']!==$source['name_field']||$candidate['phone_field']!==$source['phone_field'])return null;
+    return $candidate['payload'];
+}
+
 function tiktokRecoveryAdd(array $source,array $config,array $rows,int $now): void {
     db()->exec('BEGIN IMMEDIATE');
     try{
         $fresh=tiktokIntakeSource($config,$source['owner'],(int)$source['id']);
-        if($fresh['state']!=='active'||(tiktokConfig()['revision']??null)!==$config['revision']){
+        if($fresh['state']!=='active'||(tiktokConfig()['revision']??null)!==$config['revision']
+            ||(isset($source['claim_until'])&&!sql('SELECT 1 FROM tiktok_recovery WHERE source=? AND revision=? AND next_at=?',
+                [$source['id'],$config['revision'],$source['claim_until']])->fetchColumn())){
             db()->exec('ROLLBACK');
             return;
         }
         bridgeBackground($source['owner']);
         $route=tiktokIntakeRoute($source['owner'],$source['route']);
+        sql('DELETE FROM tiktok_recovery_candidate WHERE expires<=?',[$now]);
         $pending=(int)sql("SELECT COUNT(*) FROM tiktok_inbox WHERE source=? AND state='pending'",[$source['id']])->fetchColumn();
         $added=[];$exact=[];$review=[];
         foreach($rows as $lead=>$row){
@@ -121,10 +209,17 @@ function tiktokRecoveryAdd(array $source,array $config,array $rows,int $now): vo
                 }catch(InvalidArgumentException $e){$review[]=$lead;}
                 continue;
             }
-            if($accepted||$pending+count($added)>=2000)continue;
-            $insert=sql('INSERT OR IGNORE INTO tiktok_inbox(source,lead,received,next_at) VALUES(?,?,?,?)',
-                [$source['id'],$lead,$now,$now]);
-            if($insert->rowCount())$added[]=$lead;
+            if(!$accepted){
+                if($pending+count($added)>=2000)continue;
+                sql('INSERT INTO tiktok_inbox(source,lead,received,next_at) VALUES(?,?,?,?)',[$source['id'],$lead,$now,$now]);
+                $added[]=$lead;
+            }elseif($accepted['state']!=='pending')continue;
+            try{
+                $payload=tiktokRecoveryExactPayload($fresh,$row);
+                $data=seal(['payload'=>$payload,'name_field'=>$fresh['name_field'],'phone_field'=>$fresh['phone_field']]);
+                sql('INSERT INTO tiktok_recovery_candidate VALUES(?,?,?,?) ON CONFLICT(source,lead) DO UPDATE SET
+                    expires=excluded.expires,data=excluded.data',[$source['id'],$lead,$now+3600,$data]);
+            }catch(InvalidArgumentException $e){/* Normal API lookup still has the configured form fields. */}
         }
         db()->exec('COMMIT');
     }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
@@ -136,22 +231,19 @@ function tiktokRecoveryAdd(array $source,array $config,array $rows,int $now): vo
     }
 }
 
-function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
+function tiktokRecoveryTick(?callable $http=null,?int $now=null,bool $parallel=false): void {
+    static $schemaReady=false;
     $config=tiktokConfig();
     if(!isset($config['app_id'],$config['revision']))return;
+    $clockMs=$now===null?(int)(microtime(true)*1000):null;
     $now??=time();
     $since=(int)setting('tiktok_recovery_since');
-    if(!$since){$since=$now;setting('tiktok_recovery_since',(string)$since);}
-    tiktokIntakeSchema();
-    tiktokRecoverySchema();
-    $source=sql("SELECT s.*,r.task,r.format,r.started AS export_started,
-        COALESCE(r.next_at,?+(s.id % 120)) AS due FROM tiktok_sources s
-        JOIN entities e ON e.id=s.route AND e.owner=s.owner
-        JOIN users u ON u.id=s.owner AND u.active=1
-        LEFT JOIN tiktok_recovery r ON r.source=s.id AND r.revision=?
-        WHERE s.app=? AND s.state='active' AND s.subscription<>'' AND due<=CAST(? AS INTEGER)
-          AND s.route NOT IN (SELECT id FROM deleted_routes)
-        ORDER BY COALESCE(r.task,'')='',due,s.id LIMIT 1",[$since,$config['revision'],$config['app_id'],$now])->fetch();
+    if(!$since){
+        sql("INSERT OR IGNORE INTO settings VALUES('tiktok_recovery_since',?)",[(string)$now]);
+        $since=(int)setting('tiktok_recovery_since');
+    }
+    if(!$schemaReady){tiktokIntakeSchema();tiktokRecoverySchema();$schemaReady=true;}
+    $source=tiktokRecoveryClaim($config,$since,$now,$clockMs);
     if(!$source)return;
     $task=$source['task']??'';
     $format=$source['format']??'';
@@ -160,12 +252,10 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
     $ids=tiktokDeliverySourceIds(['lead'=>'']+$source);
     $http??=static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,4);
     $save=static function(int $due,string $task='',string $format='',int $started=0)use($source,$config): void {
-        sql('INSERT INTO tiktok_recovery VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
-            next_at=excluded.next_at,revision=excluded.revision,started=excluded.started,task=excluded.task,format=excluded.format',
-            [$source['id'],$due,$config['revision'],$started,$task,$format]);
+        sql('UPDATE tiktok_recovery SET next_at=?,task=?,format=?,started=? WHERE source=? AND revision=? AND next_at=?',
+            [$due,$task,$format,$started,$source['id'],$config['revision'],$source['claim_until']]);
     };
-    // Reserve the next cycle before the external call. A lost response must not trigger an immediate second create.
-    $save($now+TIKTOK_RECOVERY_INTERVAL);
+    $diagnostic=[];
     try{
         bridgeBackground($source['owner']);
         tiktokIntakeRoute($source['owner'],$source['route']);
@@ -197,13 +287,17 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
                 }
             }catch(InvalidArgumentException $e){
                 tiktokDeliveryTrace('recovery','recovery_download_failed',$ids,$metrics);
+                if(tiktokRecoveryRetry($config,$source,$stage,['http'=>$metrics['http'],'code'=>$metrics['provider_code']],$now,$save)){
+                    tiktokDeliveryTrace('recovery','recovery_download_retry',$ids,$metrics);
+                }else $save($now+TIKTOK_RECOVERY_INTERVAL);
                 return;
             }
             tiktokDeliveryTrace('recovery','recovery_download_ok',$ids,$metrics);
-            tiktokRecoveryAdd($source,$config,$rows,$now);
+            if($parallel)tiktokRecoveryApply($source,$config,$rows,$now);
+            else tiktokRecoveryAdd($source,$config,$rows,$now);
+            $save($now+TIKTOK_RECOVERY_INTERVAL);
             return;
         }
-        $diagnostic=[];
         $data=tiktokCall($url,$params,$headers,$http,$diagnostic,
             ['delivery_source'=>['lead'=>'','request_id'=>'']+$source,'recovery_operation'=>$stage]);
         $taskId=tiktokIntakeId($data['task_id']??null);
@@ -214,12 +308,59 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null): void {
         }elseif($status==='SUCCEED'&&in_array($data['file_type']??null,['csv','zip'],true)){
             $save($now,$taskId,$data['file_type'],$started?:$now);
         }else{
+            $save($now+TIKTOK_RECOVERY_INTERVAL);
             tiktokDeliveryTrace('recovery',$status==='SUCCEED'?'recovery_format_unsupported':'recovery_task_failed',$ids);
         }
     }catch(InvalidArgumentException|BackgroundDenied $e){
-        tiktokDeliveryTrace('recovery','recovery_'.$stage.'_stopped',$ids);
+        $retry=tiktokRecoveryRetry($config,$source,$stage,$diagnostic,$now,$save);
+        if(!$retry)$save($now+TIKTOK_RECOVERY_INTERVAL);
+        tiktokDeliveryTrace('recovery','recovery_'.$stage.($retry?'_retry':'_stopped'),$ids);
     }catch(Throwable $e){
+        $save($now+TIKTOK_RECOVERY_INTERVAL);
         tiktokDeliveryTrace('recovery','recovery_'.$stage.'_error',$ids);
         error_log('Lead Bridge TikTok export: '.get_class($e));
+    }
+}
+
+function tiktokRecoveryApply(array $source,array $config,array $rows,int $now): void {
+    if(!$rows)return;
+    $control=getenv('BRIDGE_CONTROL')?:home();
+    $lock=fopen($control.'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');
+    if(!$lock)throw new RuntimeException('Cannot acquire recovery dispatch lock');
+    try{
+        if(!flock($lock,LOCK_EX))throw new RuntimeException('Cannot acquire recovery dispatch lock');
+        clearstatcache(true,$control.'/deploy.pause');
+        if(!is_file($control.'/deploy.pause'))tiktokRecoveryAdd($source,$config,$rows,$now);
+    }finally{fclose($lock);}
+}
+
+function tiktokRecoveryProcesses(array &$workers): bool {
+    if(!function_exists('proc_open')||!function_exists('posix_getppid'))return false;
+    $running=false;
+    for($i=0;$i<TIKTOK_RECOVERY_WORKERS;$i++){
+        if(isset($workers[$i])&&is_resource($workers[$i])){
+            if(proc_get_status($workers[$i])['running']){$running=true;continue;}
+            proc_close($workers[$i]);
+            $workers[$i]=time()+15;
+        }
+        if(($workers[$i]??0)>time())continue;
+        $process=proc_open([PHP_BINARY,__FILE__,'tiktok-recovery-worker',(string)getmypid()],
+            [0=>['file','/dev/null','r'],1=>STDOUT,2=>STDERR],$pipes);
+        $workers[$i]=$process?:time()+15;
+        if($process)$running=true;
+    }
+    return $running;
+}
+
+function tiktokRecoveryWorker(int $parent): void {
+    if($parent<2||!function_exists('posix_getppid'))throw new InvalidArgumentException('Recovery worker requires a parent');
+    $pause=(getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause';
+    while(posix_getppid()===$parent){
+        clearstatcache(true,$pause);
+        if(!is_file($pause)){
+            try{tiktokRecoveryTick(parallel:true);}
+            catch(Throwable $e){error_log('Lead Bridge TikTok recovery: '.get_class($e));sleep(2);}
+        }
+        usleep(250000);
     }
 }

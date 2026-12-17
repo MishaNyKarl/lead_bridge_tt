@@ -293,6 +293,10 @@ function tiktokDeliveryTraceCard(): void {
         'recovery_discovered'=>'Lead ID найден в резервной выгрузке',
         'recovery_format_unsupported'=>'Формат выгрузки не поддерживается','recovery_task_failed'=>'TikTok не подготовил выгрузку',
         'lead_read_id_mismatch'=>'TikTok вернул другой Lead ID',
+        'dispatch_queued_from_export'=>'Заявка передана в очередь по уже скачанной точной строке',
+        'recovery_download_retry'=>'Запланирована повторная загрузка готовой выгрузки',
+        'recovery_status_retry'=>'Запланирована повторная проверка готовности выгрузки',
+        'recovery_create_retry'=>'Создание выгрузки отложено после ответа о лимите',
         'recovery_exact_export_queued'=>'Точная строка из выгрузки передана в очередь',
         'recovery_exact_export_review'=>'Точная строка требует проверки полей'
     ];

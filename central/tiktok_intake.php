@@ -256,11 +256,13 @@ function tiktokIntakeRead(array $source,string $lead,string $token,callable $htt
 }
 function tiktokIntakeFinish(array $source,string $state,string $message=''): void {
     sql('UPDATE tiktok_inbox SET state=?,message=? WHERE source=? AND lead=? AND state=?',[$state,$message,$source['id'],$source['lead'],'pending']);
+    sql('DELETE FROM tiktok_recovery_candidate WHERE source=? AND lead=?',[$source['id'],$source['lead']]);
 }
 function tiktokIntakeTick(?callable $http=null): void {
     $config=tiktokConfig();
     if(!isset($config['app_id']))return;
     tiktokIntakeSchema();
+    tiktokRecoverySchema();
     $source=sql("SELECT s.*,i.lead,i.attempts,i.request_id FROM tiktok_inbox i JOIN tiktok_sources s ON s.id=i.source
         JOIN entities e ON e.id=s.route AND e.owner=s.owner JOIN users u ON u.id=s.owner AND u.active=1
         WHERE s.app=? AND s.state='active' AND i.state='pending' AND i.next_at<=?
@@ -282,7 +284,13 @@ function tiktokIntakeTick(?callable $http=null): void {
         tiktokIntakeRoute($source['owner'],$source['route']);
         $token=tiktokGrantToken(tiktokGrants($source['owner'],$config),$source['advertiser']);
         $stage='lead_read';
-        $payload=tiktokIntakeRead($source,$source['lead'],$token,$http??static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,4),$diagnostic,true);
+        $fromExport=false;
+        try{
+            $payload=tiktokIntakeRead($source,$source['lead'],$token,$http??static fn($url,$body,$headers)=>httpRequest($url,$body,$headers,4),$diagnostic,true);
+        }catch(InvalidArgumentException $e){
+            if($e->getMessage()!==TIKTOK_INTAKE_ID_MISMATCH||($payload=tiktokRecoveryEvidence($source))===null)throw $e;
+            $fromExport=true;
+        }
         $stage='dispatch_queue';
         $result='source_changed';
         db()->exec('BEGIN IMMEDIATE');
@@ -294,7 +302,7 @@ function tiktokIntakeTick(?callable $http=null): void {
                 $route=tiktokIntakeRoute($source['owner'],$source['route']);
                 $duplicate=tiktokIntakeExistingLead($source['owner'],$source['lead']);
                 if(!$duplicate)enqueueUnlocked($source['route'],$route,$payload);
-                $result=$duplicate?'duplicate_lead':'dispatch_queued';
+                $result=$duplicate?'duplicate_lead':($fromExport?'dispatch_queued_from_export':'dispatch_queued');
                 tiktokIntakeFinish($source,$duplicate?'duplicate':'queued',$duplicate?'Лид уже принят мостом.':'Лид передан в рабочую очередь.');
             }
             db()->exec('COMMIT');
@@ -322,7 +330,7 @@ function tiktokIntakeTick(?callable $http=null): void {
         throw $e;
     }
 }
-function tiktokIntakeWorkerTick(): void {
+function tiktokIntakeWorkerTick(bool $runRecovery=true): void {
     static $next=0,$nextRecovery=0;
     if(time()<$next)return;
     $next=time()+2;
@@ -333,7 +341,7 @@ function tiktokIntakeWorkerTick(): void {
     try{
         if(flock($lock,LOCK_EX|LOCK_NB)&&!is_file($control.'/deploy.pause')){
             tiktokIntakeTick();
-            if(time()>=$nextRecovery&&!is_file($control.'/deploy.pause')){
+            if($runRecovery&&time()>=$nextRecovery&&!is_file($control.'/deploy.pause')){
                 $nextRecovery=time()+4;
                 tiktokRecoveryTick();
             }

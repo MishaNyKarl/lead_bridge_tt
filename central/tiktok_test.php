@@ -484,6 +484,16 @@ tiktokRecoveryAdd($source,$config,[$wrongResponseLead=>['name'=>'Export fixture'
 $exact=sql('SELECT payload,state FROM leads WHERE external_id=?',[$wrongResponseLead])->fetchAll();
 check(count($exact)===1&&$exact[0]['state']==='queued'
     &&unseal($exact[0]['payload'])['phone']==='+12025550129','a matching export queues exactly once using its own answers');
+$sameCycle='9223372036854775997';
+tiktokRecoveryAdd($source,$config,[$sameCycle=>['lead_id'=>$sameCycle,'name'=>'Export fixture']+$exactRow],time());
+$candidate=sql('SELECT data FROM tiktok_recovery_candidate WHERE source=? AND lead=?',[$sourceId,$sameCycle])->fetchColumn();
+check(is_string($candidate)&&!str_contains($candidate,'5550129'),'exact export payload is encrypted while the API read is pending');
+tiktokIntakeTick(fn()=>reply(['meta_data'=>['page_id'=>$sourceForm,'lead_id'=>$recoveryLead,'ad_id'=>'31','create_time'=>time()],
+    'lead_data'=>['name'=>'Other lead','phone_number'=>'+12025550130']]));
+$payload=unseal(sql('SELECT payload FROM leads WHERE external_id=?',[$sameCycle])->fetchColumn());
+check($payload['lead_id']===$sameCycle&&$payload['phone']==='+12025550129'
+    &&!sql('SELECT data FROM tiktok_recovery_candidate WHERE source=? AND lead=?',[$sourceId,$sameCycle])->fetchColumn(),
+    'mismatched read uses only exact answers from the same export cycle and deletes temporary data');
 sql("UPDATE tiktok_sources SET phone_field='mobile' WHERE id=?",[$sourceId]);
 $recoveryTrace=implode(' ',sql("SELECT data FROM tiktok_delivery_trace WHERE phase='recovery' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN));
 check(str_contains($recoveryTrace,'recovery_discovered')&&str_contains($recoveryTrace,'20261201163727F28FFD71AF3692E6E522')
@@ -498,6 +508,28 @@ rejects(fn()=>iterator_to_array(tiktokRecoveryRows('unexpected',$sourceForm,$rec
 sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
 tiktokRecoveryTick(static function(){throw new LogicException('Paused source must not start a recovery task');},$recoveryNow+2000);
 check($exportCalls===['create','status','download'],'paused source does not export');
+$otherForm='9223372036854775989';
+sql("INSERT INTO tiktok_sources(app,owner,advertiser,form,library,route,name_field,phone_field,state,subscription)
+    VALUES(?,'a',?,?,'','route-first','name','phone_number','active','2')",[$config['app_id'],$b,$otherForm]);
+$otherSource=(int)db()->lastInsertId();
+$claimNow=$recoveryNow+2000;$clock=$claimNow*1000;$since=$recoveryNow-120;
+$first=tiktokRecoveryClaim($config,$since,$claimNow,$clock);
+sql("UPDATE tiktok_sources SET state='active' WHERE id=?",[$sourceId]);
+check($first['id']===$otherSource&&tiktokRecoveryClaim($config,$since,$claimNow,$clock+499)===false,
+    'parallel workers share the application request budget');
+$second=tiktokRecoveryClaim($config,$since,$claimNow,$clock+500);
+check($second['id']===$sourceId&&tiktokRecoveryClaim($config,$since,$claimNow,$clock+1000)===false,
+    'parallel workers reserve different sources and avoid a duplicate create');
+check(tiktokRecoveryRetryDelay(['http'=>429,'code'=>40133])===60&&tiktokRecoveryRetryDelay(['http'=>200,'code'=>40100])===300
+    &&tiktokRecoveryRetryDelay(['http'=>0])===15,'advertiser throttling and shared throttling use different backoff');
+$retries=[];
+$retrySource=['task'=>$recoveryTask,'export_started'=>$claimNow-10,'format'=>'csv']+$first;
+check(tiktokRecoveryRetry($config,$retrySource,'download',['http'=>0],$claimNow,
+    static function(...$args)use(&$retries){$retries=$args;})&&$retries===[$claimNow+15,$recoveryTask,'csv',$claimNow-10],
+    'transient download failure retries the same export without starting another');
+sql('DELETE FROM tiktok_recovery WHERE source=?',[$otherSource]);
+sql('DELETE FROM tiktok_sources WHERE id=?',[$otherSource]);
+sql("UPDATE tiktok_sources SET state='paused' WHERE id=?",[$sourceId]);
 $mismatchLead='9223372036854775963';
 check(tiktokIntakeHint('1234',['advertiser_id'=>$b,'page_id'=>$sourceForm,'lead_id'=>$mismatchLead])===true,'paused source keeps incoming hints');
 tiktokIntakeTick($workingRead);

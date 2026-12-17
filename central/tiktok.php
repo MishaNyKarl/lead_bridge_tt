@@ -332,6 +332,13 @@ function tiktokAccountAliases(string $owner): array {
     $stored=setting('tiktok_account_aliases_'.$owner);
     return $stored===''?[]:unseal($stored);
 }
+function tiktokDirectoryNames(string $owner,string $app,array $centers): array {
+    $names=tiktokAccountAliases($owner)+tiktokStoredAccountNames($owner,$app);
+    foreach($centers as $center){
+        $names+=array_filter($center['accounts'],static fn($name)=>$name!=='');
+    }
+    return $names;
+}
 
 function tiktokParseAccountAliases(array $grants,mixed $raw): array {
     if(!is_string($raw)||strlen($raw)>100000)throw new InvalidArgumentException('Список названий слишком большой.');
@@ -483,10 +490,7 @@ function tiktokPage(): void {
         $selectedBc='';
         unset($_SESSION['tiktok_bc']);
     }
-    $names=tiktokAccountAliases($user['id'])+tiktokStoredAccountNames($user['id'],$config['app_id']);
-    foreach($centers as $center){
-        $names+=array_filter($center['accounts'],static fn($name)=>$name!=='');
-    }
+    $names=tiktokDirectoryNames($user['id'],$config['app_id'],$centers);
     $labels=[];
     foreach($accounts as $account)$labels[$account]=isset($names[$account])?$names[$account].' · '.$account:$account;
     natcasesort($labels);

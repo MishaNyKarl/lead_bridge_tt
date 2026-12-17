@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.19';
+const BRIDGE_VERSION = '1.20.20';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -674,6 +674,8 @@ HTML;
       </ol>
       <h3>Проверьте первый реальный лид</h3>
       <p>Проверьте первую заявку в «Журнале лидов». Если она есть в TikTok Leads Center, но её нет в Lead Bridge, передайте администратору Lead ID, Form ID, ID кабинета и время создания. По журналу доставки администратор сверит вебхук, ответ TikTok API и постановку в очередь.</p>
+      <h3>Подключения отдельной связки</h3>
+      <p>Откройте название в разделе «Связки» или в таблице «Подключения по связкам» на странице TikTok. В карточке связки найдите кабинет по названию или Form ID и нажмите «Открыть». Там видны последние уведомления и кнопки управления приёмом.</p>
       <h3>Включите приём из рабочей формы</h3>
       <ol>
         <li>В карточке связки нажмите «Подключить форму к этой связке». Откроется «TikTok → Приём заявок через TikTok API». Выберите кабинет, укажите Form ID и сверьте связку. Для общей формы укажите ID библиотеки этого кабинета.</li>
@@ -793,6 +795,10 @@ function panel(): void {
     .bc-accounts{border:0;padding:0;min-width:0;margin:0 0 16px}.bc-account-list{max-height:18rem;overflow:auto}.bc-account-list label{margin:0;padding:5px 0}.bc-directory li{margin:5px 0}.bc-manual form{margin-top:12px}
     .intake-batch-fields{border:0;padding:0;min-width:0;margin:0 0 16px}
     .intake-batch-fields legend{font-weight:600;margin-bottom:8px}
+    .route-tiktok-filters{display:grid;grid-template-columns:2fr 1fr;gap:16px;max-width:740px}.route-tiktok-filters label{margin-bottom:0}
+    .route-tiktok-source{scroll-margin-top:20px;margin-bottom:20px;padding:12px 18px 16px;border:1px solid #d6e2f5;border-radius:10px;background:#f7faff}
+    #route-tiktok{scroll-margin-top:20px}#route-tiktok th[scope="row"]{text-transform:none;letter-spacing:normal;color:inherit;font-size:13px}
+    #route-tiktok [aria-current="true"]{font-weight:700}
     .intake-batch-accounts{max-height:300px;overflow:auto;border:1px solid #cdd7e3;border-radius:8px}
     .intake-batch-account{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:6px 12px;padding:8px 12px}
     .intake-batch-account+.intake-batch-account{border-top:1px solid #edf0f5}
@@ -847,14 +853,24 @@ function panel(): void {
             echo '<div class="actions" style="margin-bottom:20px"><a class="button" href="?page='.$page.'&new=1">Добавить</a></div><div class="card scroll"><table><tr>'.sortHeading('name','Название',$sortColumns).($showOwner?sortHeading('owner','Пользователь',$sortColumns):'').sortHeading('description','Параметры',$sortColumns).'<th><span class="sr-only">Настройки</span></th></tr>';
             foreach($all as $id=>$e){
                 $desc=entityDescription($page,$e,$id,$showOwner);
-                echo '<tr><td>'.h($e['name']).'</td>'.($showOwner?'<td>'.h(buyerLogin(ownerOf($id))).'</td>':'').'<td>'.h($desc).'</td><td><div class="row-actions">'.($page==='route'?routeCopyButton($id,$e['name']):'').'<a class="settings-link" aria-label="Настроить '.h($e['name']).'" title="Настроить" href="?page='.$page.'&edit='.h($id).'">'.uiIcon('settings').'</a></div></td></tr>';
+                $name=$page==='route'?'<a href="'.h(tiktokRouteUrl($id)).'">'.h($e['name']).'</a>':h($e['name']);
+                echo '<tr><td>'.$name.'</td>'.($showOwner?'<td>'.h(buyerLogin(ownerOf($id))).'</td>':'').'<td>'.h($desc).'</td><td><div class="row-actions">'.($page==='route'?routeCopyButton($id,$e['name']):'').'<a class="settings-link" aria-label="Настроить '.h($e['name']).'" title="Настроить" href="?page='.$page.'&edit='.h($id).'">'.uiIcon('settings').'</a></div></td></tr>';
             }
             if(!$all)echo '<tr><td colspan="'.($showOwner?4:3).'" class="muted">Пока нет записей</td></tr>';
             echo '</table></div>';
         }
         else{
             $compactRoute=$page==='route'&&$edit!=='';
-            if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div>';manualImportCard($edit,$v);echo '<div class="card"><h2>TikTok API</h2><a href="?page=tiktok&amp;intake_route='.rawurlencode($edit).'#tiktok-intake">Подключить форму к этой связке →</a></div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
+            if($compactRoute){
+                $active=!empty($v['active']);
+                echo '<div class="card"><a href="?page=route">← Все связки</a><h2>'.h($v['name']).'</h2><p>'.($active?'Связка активна':'Связка выключена. Включите её в «Параметрах связки».').'</p></div>';
+                tiktokRouteCard($edit,$active);
+                echo '<div class="card">';
+                googleRouteControls($edit);
+                echo '</div>';
+                manualImportCard($edit,$v);
+                echo '<details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';
+            }
             echo '<div class="card"><h2>'.($edit?'Редактирование':'Новая запись').'</h2><form method="post">'.csrf().'<input type="hidden" name="op" value="save"><input type="hidden" name="kind" value="'.$page.'"><input type="hidden" name="id" value="'.h($edit).'">';if($page==='route')routePartnerSelect($v['partner']??'');input('name','Название',$v['name']??'');if(isAdmin()){if(!$edit)options('owner','Владелец',accountOptions(),currentUser()['id']);else echo '<p class="muted">Владелец: '.h(accountOptions()[ownerOf($edit)]??'').'</p>';}
             if($page==='tracker'){options('version','Версия',['v1'=>'Binom v1','v2'=>'Binom v2'],$v['version']??'v1');input('click_url','Полный Click URL без параметров (например https://tracker.com/click.php)',$v['click_url']??'','url');input('api_key','API key — оставьте пустым, чтобы сохранить текущий','','password',!$edit);echo '<p class="muted">Для v1: используется clickid из ответа Click API; старый параметр binom_click_id в URL оффера также поддерживается. Для v2: обычно используется /click. Ключ для v1: Settings → API; для v2: API_KEY из Settings → Click API. Проверка связки создаёт технический клик без отправки в ПП.</p>';}
             elseif($page==='partner'){options('type','Партнёрка для отправки',postbackProviders(),$v['type']??'lemonad');echo '<fieldset data-partner-account style="border:0;padding:0;min-width:0" '.(in_array($v['type']??'lemonad',['lemonad','aff1'],true)?'hidden disabled':'').'>';options('account_type','Тип аккаунта',['webmaster'=>'Вебмастер','agency'=>'Агентство'],partnerAccountType($v));echo '<p class="muted">Выберите тип, выданный вам партнёркой. Вебмастеру нужен ID потока; агентству — только ID оффера. Изменение применяется к новым заявкам всех связок этого аккаунта; уже принятые заявки сохраняют прежние настройки.</p></fieldset>';echo '<p class="muted">Адрес API выбирается автоматически по партнёрке. Сеть существующей записи менять нельзя; тип аккаунта можно изменить выше. Skylead/Cashfactories/Offerstore: токен из профиля; попросите менеджера включить отправку по API. AFF1: ключ из «Инструменты → Документация по API».</p>'; input('token','Токен аккаунта — пустое поле сохраняет текущий','','password',!$edit);}

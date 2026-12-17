@@ -28,6 +28,17 @@ foreach(['a'=>'duplicate','b'=>'queued'] as $k=>$state){
  sql('INSERT INTO tiktok_inbox(source,lead,received,next_at,state) VALUES(last_insert_rowid(),?,0,0,?)',
      [$k==='a'?'111111111':'222222222',$state]);
 }
+setting('tiktok_account_aliases_buyer_a',seal(['7654256692209008661'=>'Klan Norte']));
+saveEntity('tracker_other','tracker',entity('tracker_a','tracker'));
+saveEntity('partner_other','partner',entity('partner_a','partner'));
+saveEntity('route_other','route',array_replace(entity('route_a','route'),[
+ 'name'=>'ROUTE_OTHER','tracker'=>'tracker_other','partner'=>'partner_other'
+]));
+sql("UPDATE entities SET owner='buyer_a' WHERE id IN ('tracker_other','partner_other','route_other')");
+sql("INSERT INTO tiktok_sources(id,app,owner,advertiser,form,library,route,name_field,phone_field,state,subscription) VALUES
+  (91,'123','buyer_a','91','9000000000000000091','','route_a','name','phone_number','active','991'),
+  (92,'123','buyer_a','92','9000000000000000092','','route_other','name','phone_number','prepared',''),
+  (93,'123','buyer_b','93','9000000000000000093','','route_b','name','phone_number','paused','992')");
 ''',encoding='utf8')
 subprocess.run(['php',str(fixture),str(root/'action.php')],env=env,check=True)
 sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
@@ -107,6 +118,28 @@ try:
            and 'Источник не найден' in trace and 'PRIVATE_SIGNATURE' not in trace,
            'unrecognized and rejected requests appear without raw signatures')
  assert_ok('id="tiktok-delivery-trace"' not in a.req('?page=tiktok')[1],'buyer cannot view global webhook diagnostics')
+ listing=a.req('?page=tiktok')[1]
+ assert_ok('Подключения по связкам' in listing and 'edit=route_a#route-tiktok' in listing
+           and '9000000000000000091' not in listing and 'edit=route_b#route-tiktok' not in listing,
+           'TikTok page summarizes only visible routes without rendering individual sources')
+ card=a.req('?page=route&edit=route_a')[1]
+ assert_ok('Klan Norte' in card and '9000000000000000091' in card and 'data-source-search' in card
+           and '9000000000000000092' not in card and '9000000000000000093' not in card
+           and 'name="intake_source"' not in card,
+           'route lists only its current sources and loads controls on demand')
+ assert_ok(a.req('?page=route&edit=route_b&tiktok_source=93')[0]==404,
+           'buyer cannot open a different owner’s route')
+ assert_ok('Подключение TikTok недоступно для этой связки' in a.req('?page=route&edit=route_a&tiktok_source=92')[1],
+           'even owned source ID cannot be opened inside a different route')
+ detail=admin.req('?page=route&edit=route_a&tiktok_source=91')[1]
+ assert_ok('id="route-tiktok-source"' in detail and 'name="intake_source"' not in detail,
+           'administrator can read another owner’s source but cannot change intake from the route')
+ detail=a.req('?page=route&edit=route_a&tiktok_source=91')[1]
+ assert_ok('value="tiktok_intake_pause"' in detail and '9000000000000000091' in detail,
+           'owner can manage the selected source from the route')
+ status,detail=a.req('?page=route&edit=route_a&tiktok_source=91',data=dict(csrf=a.csrf,op='tiktok_intake_pause',intake_source=91))
+ assert_ok(status==200 and 'id="route-tiktok-source"' in detail and 'value="tiktok_intake_enable"' in detail,
+           'pausing a source returns to its route with the saved status')
  # Persistent session cookie and private storage survive inactivity and server restart.
  assert_ok(any('Max-Age=2592000' in v and 'secure' in v.lower() and 'httponly' in v.lower() and 'SameSite=Strict' in v for v in a.cookies),'persistent secure cookie has 30-day lifetime')
  saved_cookie=a.cookie

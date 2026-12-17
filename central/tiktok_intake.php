@@ -29,7 +29,7 @@ function tiktokIntakeRoute(string $owner,string $id): array {
     if(empty($route['active']))throw new InvalidArgumentException('Сначала включите связку.');
     return $route;
 }
-function tiktokIntakeSave(array $config,string $owner,array $grants,array $input,?callable $http=null): void {
+function tiktokIntakeSave(array $config,string $owner,array $grants,array $input,?callable $http=null): int {
     if(!isset($config['app_id']))throw new InvalidArgumentException('Приложение TikTok не настроено.');
     foreach(['advertiser','form'] as $name){
         if(!tiktokId($input[$name]))throw new InvalidArgumentException('Нужны числовые ID кабинета и формы.');
@@ -67,6 +67,7 @@ function tiktokIntakeSave(array $config,string $owner,array $grants,array $input
         $config['app_id'],$owner,$input['advertiser'],$input['form'],$input['library'],$input['route'],$input['name_field'],$input['phone_field']
     ]);
     if(!$insert->rowCount())throw new InvalidArgumentException('Для этого кабинета и формы уже есть источник.');
+    return (int)db()->lastInsertId();
 }
 function tiktokIntakeEnable(array $config,string $owner,int $sourceId,?callable $http=null): void {
     $source=tiktokIntakeSource($config,$owner,$sourceId);
@@ -593,11 +594,14 @@ function tiktokIntakeMutation(string $op,array $user): bool {
             'library'=>clean($_POST['intake_library']??'',40),'route'=>required($_POST,'intake_route',80),
             'name_field'=>clean($_POST['intake_name']??'name',120),'phone_field'=>required($_POST,'intake_phone',120)
         ];
-        tiktokIntakeSave($config,$owner,tiktokGrants($owner,$config),$input);
+        $id=tiktokIntakeSave($config,$owner,tiktokGrants($owner,$config),$input);
+        $route=$input['route'];
     }else{
         $id=filter_var($_POST['intake_source']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
         if($id===false)throw new InvalidArgumentException('Некорректный источник TikTok.');
         $source=tiktokIntakeSource($config,$owner,$id);
+        uiEntity($source['route'],'route');
+        $route=$source['route'];
         opsRecheck();bridgeBackground($owner);
         if($op==='tiktok_intake_enable'){
             tiktokIntakeEnable($config,$owner,$id);
@@ -617,7 +621,7 @@ function tiktokIntakeMutation(string $op,array $user): bool {
         }
     }
     audit($op);
-    redirect('?page=tiktok#tiktok-intake');
+    redirect(tiktokRouteUrl($route,$id));
 }
 function tiktokIntakeFormFields(string $name,string $phone): void {
     input('intake_name','Ключ имени',$name,req:false);
@@ -627,15 +631,15 @@ function tiktokIntakeCard(array $user,array $config,array $directory,string $sel
     $accounts=$selectedBc===''?$directory:array_intersect_key($directory,$centers[$selectedBc]['accounts']);
     tiktokIntakeSchema();
     $owner=$user['id'];
-    $app=$config['app_id'];
     $routes=uiEntities('route');
     $ownRoutes=[];
     foreach($routes as $id=>$route){
         if(ownerOf($id)===$owner&&!empty($route['active']))$ownRoutes[$id]=$route['name'];
     }
     echo '<div class="card" id="tiktok-intake"><h2>Приём заявок через TikTok API</h2>';
+    $selectedRoute=clean($_GET['intake_route']??'',80);
+    if(!isset($ownRoutes[$selectedRoute]))$selectedRoute='';
     if($directory&&$ownRoutes){
-        $selectedRoute=clean($_GET['intake_route']??'',80);
         tiktokIntakeBatchCard($directory,$ownRoutes,$selectedRoute,$centers,$selectedBc);
     }else echo '<p>Подключите кабинет TikTok и включите связку.</p>';
     if($accounts&&$ownRoutes){
@@ -648,48 +652,172 @@ function tiktokIntakeCard(array $user,array $config,array $directory,string $sel
         tiktokIntakeFormFields('name','phone_number');
         echo '<button>Подготовить приём</button></form></details>';
     }
-    $sources=isAdmin()
-        ?sql('SELECT * FROM tiktok_sources WHERE app=? ORDER BY id DESC',[$app])
-        :sql('SELECT * FROM tiktok_sources WHERE app=? AND owner=? ORDER BY id DESC',[$app,$owner]);
-    $states=['prepared'=>'Подготовлен','registering'=>'Подписка требует сверки','active'=>'Приём включён','paused'=>'На паузе'];
-    foreach($sources as $source){
-        if($selectedBc!==''&&!isset($accounts[$source['advertiser']]))continue;
-        $id=$source['id'];
-        $canChange=$source['owner']===$owner;
-        $route=$routes[$source['route']]['name']??'Связка недоступна';
-        echo '<details><summary>'.h($route.' · '.($accounts[$source['advertiser']]??$source['advertiser']).' · '.$source['form'].' · '.$states[$source['state']]).'</summary>';
-        if($source['message']!=='')echo '<p role="status">'.h($source['message']).'</p>';
-        if($source['subscription']!=='')echo '<p>Подписка '.h($source['subscription']).'</p>';
-        if($canChange&&$source['state']!=='registering'){
-            echo '<form method="post">'.csrf().'<input type="hidden" name="intake_source" value="'.h($id).'">';
-            if($source['state']==='active'){
-                echo '<button name="op" value="tiktok_intake_pause">Приостановить приём</button>';
-            }else{
-                echo '<p>Новые заявки из этой формы будут отправляться через указанную связку.</p><button name="op" value="tiktok_intake_enable">Включить приём и отправку</button>';
-            }
-            echo '</form>';
-        }
-        if($canChange&&in_array($source['state'],['paused','prepared'],true)){
-            echo '<details><summary>Поля формы</summary><form method="post">'.csrf()
-                .'<input type="hidden" name="intake_source" value="'.h($id).'">';
-            // These controls are inside a labelled form but repeat across sources.
-            echo '<label>Ключ имени <input name="intake_name" value="'.h($source['name_field']).'"></label>';
-            echo '<label>Ключ телефона <input name="intake_phone" value="'.h($source['phone_field']).'" required></label>';
-            echo '<button name="op" value="tiktok_intake_fields">Сохранить поля</button></form></details>';
-        }
-        $recent=sql('SELECT lead,received,state,message,request_id FROM tiktok_inbox WHERE source=? ORDER BY received DESC,rowid DESC LIMIT 10',[$id])->fetchAll();
-        $intakeStates=['pending'=>'Ожидает чтения','queued'=>'Передан в очередь','duplicate'=>'Уже принят','review'=>'Требует проверки'];
-        if($recent)echo '<h3>Последние уведомления</h3>';
-        foreach($recent as $entry){
-            $trace=$entry['request_id']===''?'':' · Request ID '.$entry['request_id'];
-            echo '<p>'.h(displayDate(gmdate('c',(int)$entry['received'])).' · '.$entry['lead'].' · '.$intakeStates[$entry['state']].$trace.' '.$entry['message']).'</p>';
-            if($canChange&&$source['state']==='active'&&$entry['state']==='review'){
-                echo '<form method="post">'.csrf().'<input type="hidden" name="intake_source" value="'.h($id).'">'
-                    .'<input type="hidden" name="intake_lead" value="'.h($entry['lead']).'">'
-                    .'<button class="secondary" name="op" value="tiktok_intake_retry">Проверить лид ещё раз</button></form>';
-            }
-        }
-        echo '</details>';
-    }
+    tiktokIntakeRouteIndex($user,$config['app_id'],$routes,$selectedBc===''?null:$accounts);
     echo '</div>';
+}
+
+function tiktokIntakeSourceControls(array $source,bool $canChange): void {
+    $id=$source['id'];
+    if($source['message']!=='')echo '<p role="status">'.h($source['message']).'</p>';
+    if($source['subscription']!=='')echo '<p>Подписка '.h($source['subscription']).'</p>';
+    if($canChange&&$source['state']!=='registering'){
+        echo '<form method="post">'.csrf().'<input type="hidden" name="intake_source" value="'.h($id).'">';
+        if($source['state']==='active'){
+            echo '<button name="op" value="tiktok_intake_pause">Приостановить приём</button>';
+        }else{
+            echo '<p>Новые заявки из этой формы будут отправляться через указанную связку.</p><button name="op" value="tiktok_intake_enable">Включить приём и отправку</button>';
+        }
+        echo '</form>';
+    }
+    if($canChange&&in_array($source['state'],['paused','prepared'],true)){
+        echo '<details><summary>Поля формы</summary><form method="post">'.csrf()
+            .'<input type="hidden" name="intake_source" value="'.h($id).'">';
+        echo '<label>Ключ имени <input name="intake_name" value="'.h($source['name_field']).'"></label>';
+        echo '<label>Ключ телефона <input name="intake_phone" value="'.h($source['phone_field']).'" required></label>';
+        echo '<button name="op" value="tiktok_intake_fields">Сохранить поля</button></form></details>';
+    }
+    $recent=sql('SELECT lead,received,state,message,request_id FROM tiktok_inbox WHERE source=? ORDER BY received DESC,rowid DESC LIMIT 10',[$id])->fetchAll();
+    $intakeStates=['pending'=>'Ожидает чтения','queued'=>'Передан в очередь','duplicate'=>'Уже принят','review'=>'Требует проверки'];
+    if($recent)echo '<h3>Последние уведомления</h3>';
+    foreach($recent as $entry){
+        $trace=$entry['request_id']===''?'':' · Request ID '.$entry['request_id'];
+        echo '<p>'.h(displayDate(gmdate('c',(int)$entry['received'])).' · '.$entry['lead'].' · '.$intakeStates[$entry['state']].$trace.' '.$entry['message']).'</p>';
+        if($canChange&&$source['state']==='active'&&$entry['state']==='review'){
+            echo '<form method="post">'.csrf().'<input type="hidden" name="intake_source" value="'.h($id).'">'
+                .'<input type="hidden" name="intake_lead" value="'.h($entry['lead']).'">'
+                .'<button class="secondary" name="op" value="tiktok_intake_retry">Проверить лид ещё раз</button></form>';
+        }
+    }
+}
+
+function tiktokRouteUrl(string $route,?int $source=null): string {
+    $url='?page=route&edit='.rawurlencode($route);
+    return $source===null?$url.'#route-tiktok':$url.'&tiktok_source='.$source.'#route-tiktok-source';
+}
+
+function tiktokIntakeRouteIndex(array $user,string $app,array $routes,?array $accounts): void {
+    $admin=$user['role']==='admin';
+    $rows=sql("SELECT s.route,s.advertiser,s.state,COUNT(*) AS n FROM tiktok_sources s
+        JOIN entities e ON e.id=s.route AND e.owner=s.owner AND e.kind='route'
+        WHERE s.app=?".($admin?'':' AND s.owner=?').'
+        GROUP BY s.route,s.advertiser,s.state',$admin?[$app]:[$app,$user['id']]);
+    $counts=[];
+    foreach($rows as $row){
+        $route=$row['route'];
+        if(!isset($routes[$route])||($accounts!==null&&!isset($accounts[$row['advertiser']])))continue;
+        $counts[$route]??=['total'=>0,'active'=>0];
+        $counts[$route]['total']+=(int)$row['n'];
+        if($row['state']==='active')$counts[$route]['active']+=(int)$row['n'];
+    }
+    echo '<h3>Подключения по связкам</h3>';
+    if(!$counts){
+        echo '<p class="muted">'.($accounts===null?'Подключений пока нет.':'В выбранном БЦ нет подключений.').'</p>';
+        return;
+    }
+    uksort($counts,static fn($a,$b)=>strnatcasecmp($routes[$a]['name'],$routes[$b]['name']));
+    echo '<table aria-label="Подключения по связкам"><thead><tr><th scope="col">Связка</th><th scope="col">Приём включён</th><th scope="col">Всего подключений</th></tr></thead><tbody>';
+    foreach($counts as $id=>$count){
+        $name=$routes[$id]['name'];
+        echo '<tr><th scope="row"><a href="'.h(tiktokRouteUrl($id)).'">'.h($name).'</a></th><td>'.$count['active'].'</td><td>'.$count['total'].'</td></tr>';
+    }
+    echo '</tbody></table>';
+}
+
+function tiktokRouteCard(string $route,bool $active): void {
+    uiEntity($route,'route');
+    $viewer=requireUser();
+    $owner=ownerOf($route);
+    $config=tiktokConfig();
+    $app=$config['app_id']??'';
+    $canChange=$viewer['id']===$owner;
+    echo '<section class="card scroll" id="route-tiktok" aria-labelledby="route-tiktok-heading"><h2 id="route-tiktok-heading">Подключения TikTok API</h2>';
+    if($app===''){
+        echo '<p class="muted">Приложение TikTok ещё не настроено.</p></section>';
+        return;
+    }
+    if($active&&$canChange){
+        echo '<p><a class="button secondary" href="?page=tiktok&amp;intake_route='.rawurlencode($route).'#tiktok-intake">Подключить форму к этой связке</a></p>';
+    }
+    tiktokIntakeSchema();
+    $sources=sql('SELECT * FROM tiktok_sources WHERE app=? AND owner=? AND route=?',[$app,$owner,$route])->fetchAll();
+    if(!$sources){
+        echo '<p class="muted">У этой связки пока нет подключений TikTok.</p></section>';
+        return;
+    }
+    $grants=tiktokGrants($owner,$config);
+    $centers=tiktokBcView(tiktokBcSaved($owner,$config),$grants);
+    $names=tiktokDirectoryNames($owner,$app,$centers);
+    $states=['active'=>'Приём включён','prepared'=>'Подготовлен','paused'=>'На паузе','registering'=>'Подписка требует сверки'];
+    foreach($sources as &$source)$source['cabinet']=$names[$source['advertiser']]??'';
+    unset($source);
+    usort($sources,static fn($a,$b)=>strnatcasecmp($a['cabinet']?:$a['advertiser'],$b['cabinet']?:$b['advertiser'])
+        ?:strcmp($a['form'],$b['form']));
+    $selected=filter_var($_GET['tiktok_source']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
+    if($selected!==false){
+        $details=array_column($sources,null,'id')[$selected]??null;
+        if($details===null){
+            echo '<p class="error" role="status">Подключение TikTok недоступно для этой связки.</p>';
+        }else{
+            echo '<div class="route-tiktok-source" id="route-tiktok-source" tabindex="-1"><h3>'.h($details['cabinet']?:$details['advertiser']).' · '.tiktokIntakeBadge($details['state'],$states).'</h3>';
+            echo '<p>Кабинет <code>'.h($details['advertiser']).'</code> · Form ID <code>'.h($details['form']).'</code>';
+            if($details['library']!=='')echo ' · Библиотека <code>'.h($details['library']).'</code>';
+            echo '</p><p><a href="'.h(tiktokRouteUrl($route)).'">Закрыть сведения</a></p>';
+            tiktokIntakeSourceControls($details,$canChange);
+            echo '</div>';
+        }
+    }
+    ?>
+    <div class="route-tiktok-filters" hidden>
+        <label>Поиск по кабинету или Form ID <input type="search" data-source-search autocomplete="off"></label>
+        <label>Статус приёма <select data-source-status>
+            <option value="">Все статусы</option>
+            <?php foreach($states as $state=>$label):?><option value="<?=h($state)?>"><?=h($label)?></option><?php endforeach;?>
+        </select></label>
+    </div>
+    <p class="muted" data-source-count role="status">Подключений: <?=count($sources)?></p>
+    <table aria-label="Подключения TikTok этой связки">
+        <thead><tr><th scope="col">Кабинет</th><th scope="col">Form ID</th><th scope="col">Статус</th><th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
+        <tbody>
+        <?php foreach($sources as $source):?>
+            <tr data-source-state="<?=h($source['state'])?>">
+                <th scope="row" data-source-cabinet><?php if($source['cabinet']!==''):?><strong><?=h($source['cabinet'])?></strong><br><?php endif;?><code><?=h($source['advertiser'])?></code></th>
+                <td data-source-form><code><?=h($source['form'])?></code></td>
+                <td><?=tiktokIntakeBadge($source['state'],$states)?></td>
+                <td><a href="<?=h(tiktokRouteUrl($route,(int)$source['id']))?>" aria-label="<?=h('Открыть '.($source['cabinet']?:$source['advertiser']).', форма '.$source['form'])?>"<?=$selected===(int)$source['id']?' aria-current="true"':''?>>Открыть</a></td>
+            </tr>
+        <?php endforeach;?>
+        </tbody>
+    </table>
+    </section>
+    <script nonce="<?=h($GLOBALS['bridge_nonce'])?>">
+    (() => {
+        const card = document.getElementById('route-tiktok');
+        const filters = card.querySelector('.route-tiktok-filters');
+        const search = filters.querySelector('[data-source-search]');
+        const state = filters.querySelector('select');
+        const rows = [...card.querySelectorAll('[data-source-state]')];
+        const count = card.querySelector('[data-source-count]');
+        function filter() {
+            const query = search.value.trim().toLocaleLowerCase('ru');
+            let visible = 0;
+            for (const row of rows) {
+                const cabinet = row.querySelector('[data-source-cabinet]').textContent.toLocaleLowerCase('ru');
+                const form = row.querySelector('[data-source-form]').textContent;
+                row.hidden = (state.value !== '' && state.value !== row.dataset.sourceState)
+                    || (!cabinet.includes(query) && !form.includes(query));
+                if (!row.hidden) visible++;
+            }
+            count.textContent = visible === 0 ? 'Подключения не найдены.' : 'Показано ' + visible + ' из ' + rows.length;
+        }
+        search.addEventListener('input', filter);
+        state.addEventListener('change', filter);
+        filters.hidden = false;
+    })();
+    </script>
+    <?php
+}
+
+function tiktokIntakeBadge(string $state,array $states): string {
+    $color=match($state){'active'=>' good','registering'=>' warn',default=>''};
+    return '<span class="badge'.$color.'">'.h($states[$state]??'Неизвестный статус').'</span>';
 }

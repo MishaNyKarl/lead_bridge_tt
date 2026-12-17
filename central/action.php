@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.17';
+const BRIDGE_VERSION = '1.20.18';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -333,14 +333,21 @@ function processLead(string $id,?callable $http=null): void {
     } catch(Throwable $e) { $state=sql('SELECT state FROM leads WHERE id=?',[$id])->fetchColumn(); stage($id,$state==='partner_pending'?'partner_review':'binom_review',['message'=>'Обработка прервана; нужна сверка','response'=>seal(['error'=>!empty($isAff1)?get_class($e):$e->getMessage()])]); }
     finally { flock($lock,LOCK_UN);fclose($lock); }
 }
+function bridgeDatabaseBusy(Throwable $error): bool {
+    return $error instanceof PDOException&&in_array(((int)($error->errorInfo[1]??0))&255,[5,6],true);
+}
+function workerHeartbeat(): void {
+    try{setting('worker_heartbeat',(string)time());}
+    catch(PDOException $e){if(!bridgeDatabaseBusy($e))throw $e;}
+}
 function worker(bool $once=false): void {
     $lock=fopen(home().'/worker.lock','c');if(!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('Worker already running');
     $recoveryWorkers=[];
     // A previous process may have died after the remote service accepted its request.
     sql("UPDATE leads SET state=CASE WHEN state='partner_pending' THEN 'partner_review' ELSE 'binom_review' END,message='Процесс прервался. Сверьте результат перед повтором',updated=? WHERE state IN ('binom_pending','partner_pending')",[gmdate('c')]);
-    do {$parallelRecovery=!$once&&tiktokRecoveryProcesses($recoveryWorkers);setting('worker_heartbeat',(string)time());$ids=sql("SELECT l.id FROM leads l WHERE l.state IN ('queued','click_ready')
+    do {$parallelRecovery=!$once&&tiktokRecoveryProcesses($recoveryWorkers);workerHeartbeat();$ids=sql("SELECT l.id FROM leads l WHERE l.state IN ('queued','click_ready')
             AND NOT EXISTS (SELECT 1 FROM aff1_wait w WHERE w.lead=l.id AND w.next_at>?)
-            ORDER BY l.created LIMIT 20",[time()])->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick(!$parallelRecovery);if(!$once)sleep(2);}while(!$once);
+            ORDER BY l.created LIMIT 20",[time()])->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}workerHeartbeat();}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}workerHeartbeat();}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick(!$parallelRecovery);if(!$once)sleep(2);}while(!$once);
 }
 function postbackKey(string $rid,array $route): string {
     return hash_hmac('sha256','lemonad-postback|'.$rid.'|'.$route['secret'],file_get_contents(home().'/master.key'));

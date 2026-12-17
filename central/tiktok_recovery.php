@@ -32,6 +32,8 @@ function tiktokRecoveryBudget(string $app,int $next): void {
 
 function tiktokRecoveryClaim(array $config,int $since,int $now,?int $clockMs): array|false {
     // All workers reserve a source and an application-wide request slot before releasing the SQLite lock.
+    // A worker waiting for the next slot has no reason to compete for SQLite's writer lock.
+    if($clockMs!==null&&(int)sql('SELECT next_ms FROM tiktok_recovery_budget WHERE app=?',[$config['app_id']])->fetchColumn()>$clockMs)return false;
     db()->exec('BEGIN IMMEDIATE');
     try{
         if($clockMs!==null&&(int)sql('SELECT next_ms FROM tiktok_recovery_budget WHERE app=?',[$config['app_id']])->fetchColumn()>$clockMs){
@@ -181,6 +183,10 @@ function tiktokRecoveryEvidence(array $source): ?array {
 function tiktokRecoveryAdd(array $source,array $config,array $rows,int $now): void {
     db()->exec('BEGIN IMMEDIATE');
     try{
+        if(isset($source['pause_file'])){
+            clearstatcache(true,$source['pause_file']);
+            if(is_file($source['pause_file'])){db()->exec('ROLLBACK');return;}
+        }
         $fresh=tiktokIntakeSource($config,$source['owner'],(int)$source['id']);
         if($fresh['state']!=='active'||(tiktokConfig()['revision']??null)!==$config['revision']
             ||(isset($source['claim_until'])&&!sql('SELECT 1 FROM tiktok_recovery WHERE source=? AND revision=? AND next_at=?',
@@ -324,14 +330,9 @@ function tiktokRecoveryTick(?callable $http=null,?int $now=null,bool $parallel=f
 
 function tiktokRecoveryApply(array $source,array $config,array $rows,int $now): void {
     if(!$rows)return;
-    $control=getenv('BRIDGE_CONTROL')?:home();
-    $lock=fopen($control.'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');
-    if(!$lock)throw new RuntimeException('Cannot acquire recovery dispatch lock');
-    try{
-        if(!flock($lock,LOCK_EX))throw new RuntimeException('Cannot acquire recovery dispatch lock');
-        clearstatcache(true,$control.'/deploy.pause');
-        if(!is_file($control.'/deploy.pause'))tiktokRecoveryAdd($source,$config,$rows,$now);
-    }finally{fclose($lock);}
+    // Recovery only writes the local inbox and queue. The dispatcher owns external lead delivery.
+    $source['pause_file']=(getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause';
+    tiktokRecoveryAdd($source,$config,$rows,$now);
 }
 
 function tiktokRecoveryProcesses(array &$workers): bool {
@@ -355,11 +356,12 @@ function tiktokRecoveryProcesses(array &$workers): bool {
 function tiktokRecoveryWorker(int $parent): void {
     if($parent<2||!function_exists('posix_getppid'))throw new InvalidArgumentException('Recovery worker requires a parent');
     $pause=(getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause';
+    db()->exec('PRAGMA busy_timeout=1000');
     while(posix_getppid()===$parent){
         clearstatcache(true,$pause);
         if(!is_file($pause)){
             try{tiktokRecoveryTick(parallel:true);}
-            catch(Throwable $e){error_log('Lead Bridge TikTok recovery: '.get_class($e));sleep(2);}
+            catch(Throwable $e){if(!bridgeDatabaseBusy($e))error_log('Lead Bridge TikTok recovery: '.get_class($e));sleep(2);}
         }
         usleep(250000);
     }

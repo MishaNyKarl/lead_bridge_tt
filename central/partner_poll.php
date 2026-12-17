@@ -1,5 +1,5 @@
 <?php
-// Read-only agency status sync. Never calls the lead submission API.
+// Read-only partner status sync. Never calls the lead submission API.
 function applyPartnerStatus(string $id,string $status,string $partnerLead): array {
     $old=sql('SELECT * FROM partner_status WHERE lead=?',[$id])->fetch();
     if($old&&$old['partner_lead_id']!==''&&$partnerLead!==''&&$old['partner_lead_id']!==$partnerLead)throw new InvalidArgumentException('Partner lead ID mismatch',409);
@@ -34,28 +34,45 @@ function pollAgencyStatuses(?callable $http=null,?int $now=null): void {
     $batch=[];$group=null;$partner=[];
     foreach(sql("SELECT p.*,l.snapshot,l.partner_id,l.external_id,l.state FROM partner_poll p JOIN leads l ON l.id=p.lead WHERE p.next_at>=0 AND p.next_at<=? ORDER BY p.next_at,p.lead LIMIT 100",[$now])->fetchAll() as $row){
         $s=unseal($row['snapshot']);$pp=$s['partner']??[];
-        if($row['state']!=='sent'||!in_array($pp['type']??'',['skylead','cashfactories','offerstore'],true)||partnerAccountType($pp)!=='agency'||!preg_match('/^[1-9][0-9]*$/D',$row['partner_id'])){sql('UPDATE partner_poll SET next_at=-1 WHERE lead=?',[$row['lead']]);continue;}
+        $type=$pp['type']??'';
+        $supported=$type==='aff1'?aff1Hash($row['partner_id']):
+            (in_array($type,['skylead','cashfactories','offerstore'],true)&&partnerAccountType($pp)==='agency'&&preg_match('/^[1-9][0-9]*$/D',$row['partner_id']));
+        if($row['state']!=='sent'||!$supported){sql('UPDATE partner_poll SET next_at=-1 WHERE lead=?',[$row['lead']]);continue;}
         $pid=$s['route']['partner'];
         try{bridgeBackground(ownerOf(sql('SELECT route FROM leads WHERE id=?',[$row['lead']])->fetchColumn()));}catch(BackgroundDenied $e){continue;}
         $key=hash('sha256',json_encode([$pid,$pp['type'],$pp['token']],JSON_THROW_ON_ERROR));
         if($group!==null&&$key!==$group)continue;
-        $group=$key;$partner=$pp;$row['extu']=agencyExternalId($s['route'],$row['external_id']);
+        $group=$key;$partner=$pp;$row['extu']=$type==='aff1'?'':agencyExternalId($s['route'],$row['external_id']);
         // Event sequence detects a callback arriving while this request is in flight.
         $row['event_seq']=(int)sql('SELECT COALESCE(MAX(id),0) FROM partner_events WHERE lead=?',[$row['lead']])->fetchColumn();
         $batch[]=$row;sql('UPDATE partner_poll SET partner=?,next_at=? WHERE lead=?',[$pid,$now+300,$row['lead']]);
     }
     if(!$batch)return;
     $ids=array_column($batch,'partner_id');$failure='';$rows=[];
+    $isAff1=$partner['type']==='aff1';
+    $diagnostic=['http'=>0,'code'=>null,'request_id'=>null];
     try{
         foreach($batch as $lead)bridgeBackground(ownerOf(sql('SELECT route FROM leads WHERE id=?',[$lead['lead']])->fetchColumn()));
-        $base=partnerApiBase($partner['type']);
-        $response=$http($base.'/ext/list.json?id='.rawurlencode($partner['token']),http_build_query(['oid'=>implode(',',array_unique($ids))]),['Content-Type: application/x-www-form-urlencoded']);
-        $rows=agencyStatusRows($response);
-    }catch(Throwable $e){$failure=$e instanceof RuntimeException?$e->getMessage():'Ошибка чтения API';if(strlen($failure)>180)$failure='Ошибка чтения API';}
-    $map=['wait'=>'new','hold'=>'hold','approve'=>'approved','cancel'=>'rejected','trash'=>'trash'];
+        if($isAff1){
+            $query=http_build_query(['api_key'=>$partner['token'],'hashes'=>implode(',',array_unique($ids))],'','&',PHP_QUERY_RFC3986);
+            $response=$http(AFF1_API.'/lead.info?'.$query,null,[]);
+            $document=json_decode($response['body']??'',true,16);
+            $diagnostic=aff1Diagnostic($response,$document,$partner['token']);
+            $rows=aff1StatusRows($response,$document);
+        }else{
+            $base=partnerApiBase($partner['type']);
+            $response=$http($base.'/ext/list.json?id='.rawurlencode($partner['token']),http_build_query(['oid'=>implode(',',array_unique($ids))]),['Content-Type: application/x-www-form-urlencoded']);
+            $rows=agencyStatusRows($response);
+        }
+    }catch(Throwable $e){
+        $failure=!$isAff1&&$e instanceof RuntimeException?$e->getMessage():'Ошибка чтения API';
+        if(strlen($failure)>180)$failure='Ошибка чтения API';
+    }
+    if($isAff1)aff1Trace('lead.info',$batch[0]['partner'],$failure?'failed':'read',$diagnostic);
+    $map=$isAff1?AFF1_STATUSES:['wait'=>'new','hold'=>'hold','approve'=>'approved','cancel'=>'rejected','trash'=>'trash'];
     foreach($batch as $lead){
         $row=$rows[$lead['partner_id']]??null;$error=$failure;
-        if(!$error&&(!$row||$row['id']!==$lead['extu']))$error='API не вернул заявку с ожидаемыми ID';
+        if(!$error&&(!$row||(!$isAff1&&$row['id']!==$lead['extu'])))$error='API не вернул заявку с ожидаемыми ID';
         if(!$error&&!isset($map[$row['stage']]))$error='Неизвестный статус API';
         db()->exec('BEGIN IMMEDIATE');
         try{

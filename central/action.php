@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Lead Bridge: PHP 8.2+, curl, pdo_sqlite, sodium. The only public application file.
-const BRIDGE_VERSION = '1.20.15';
+const BRIDGE_VERSION = '1.20.16';
 function home(): string { return getenv('BRIDGE_DATA') ?: '/var/lib/lead-bridge'; }
 function db(): PDO {
     static $db, $pid;
@@ -28,6 +28,12 @@ function db(): PDO {
       CREATE INDEX IF NOT EXISTS partner_poll_due ON partner_poll(next_at,lead);
       CREATE INDEX IF NOT EXISTS partner_poll_partner ON partner_poll(partner);
       CREATE INDEX IF NOT EXISTS partner_events_lead ON partner_events(lead,id);
+      CREATE TABLE IF NOT EXISTS aff1_attempts (account TEXT NOT NULL,sent_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS aff1_attempts_account ON aff1_attempts(account,sent_at);
+      CREATE INDEX IF NOT EXISTS aff1_attempts_expiry ON aff1_attempts(sent_at);
+      CREATE TABLE IF NOT EXISTS aff1_wait (lead TEXT PRIMARY KEY REFERENCES leads(id),next_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS aff1_block (account TEXT PRIMARY KEY,until_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS aff1_trace (id INTEGER PRIMARY KEY,created TEXT NOT NULL,operation TEXT NOT NULL,subject TEXT NOT NULL,result TEXT NOT NULL,http INTEGER NOT NULL,provider_code TEXT,request_id TEXT);
       CREATE TRIGGER IF NOT EXISTS partner_poll_sent AFTER UPDATE OF state ON leads WHEN NEW.state="sent" AND OLD.state<>"sent" BEGIN INSERT INTO partner_poll(lead,next_at) VALUES(NEW.id,0) ON CONFLICT(lead) DO UPDATE SET next_at=0; END;
       CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY,created TEXT NOT NULL,event TEXT NOT NULL,subject TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY,login TEXT UNIQUE NOT NULL,name TEXT NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL,active INTEGER NOT NULL,epoch TEXT NOT NULL);
@@ -71,6 +77,7 @@ require_once __DIR__.'/opsvault.php'; // __OPSVAULT_MODULE__
 require_once __DIR__.'/ui.php'; // __UI_MODULE__
 require_once __DIR__.'/overview.php'; // __OVERVIEW_MODULE__
 require_once __DIR__.'/partner_poll.php'; // __POLL_MODULE__
+require_once __DIR__.'/aff1.php'; // __AFF1_MODULE__
 require_once __DIR__.'/google_sheets.php'; // __GOOGLE_MODULE__
 require_once __DIR__.'/manual_import.php'; // __MANUAL_IMPORT_MODULE__
 require_once __DIR__.'/tiktok.php'; // __TIKTOK_MODULE__
@@ -95,8 +102,9 @@ function httpRequest(string $url,?string $body,array $headers,int $timeout=40): 
     $ch=curl_init($url); $result='';$requestId='';
     curl_setopt_array($ch,[CURLOPT_HTTPHEADER=>$headers,CURLOPT_CONNECTTIMEOUT=>min(10,$timeout),CURLOPT_TIMEOUT=>$timeout,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,CURLOPT_RESOLVE=>[$host.':443:'.$ips[0]],CURLOPT_WRITEFUNCTION=>function($c,$chunk)use(&$result){if(strlen($result)+strlen($chunk)>1048576)return 0;$result.=$chunk;return strlen($chunk);}]);
     if($body!==null)curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$body]);
-    curl_setopt($ch,CURLOPT_HEADERFUNCTION,static function($c,string $header)use(&$requestId): int {
-        if(preg_match('/^x-tt-logid:\s*([a-f0-9]{16,64})\s*$/Di',$header,$match))$requestId=$match[1];
+    curl_setopt($ch,CURLOPT_HEADERFUNCTION,static function($c,string $header)use(&$requestId,$host): int {
+        if(preg_match('/^x-tt-logid:\s*([a-f0-9]{16,64})\s*$/Di',$header,$match)
+            ||($host==='api.aff1.com'&&preg_match('/^x-request-id:\s*([a-z0-9_-]{8,80})\s*$/Di',$header,$match)))$requestId=$match[1];
         return strlen($header);
     });
     curl_exec($ch); $r=['code'=>(int)curl_getinfo($ch,CURLINFO_HTTP_CODE),'error'=>curl_errno($ch)?'transport':'','body'=>$result,'request_id'=>$requestId]; curl_close($ch); return $r;
@@ -193,7 +201,7 @@ function partnerLeadBody(array $route,array $p,string $base,string $click): arra
 }
 
 function partnerAccountType(array $partner): string {
-    if(($partner['type']??'lemonad')==='lemonad')return 'webmaster';
+    if(in_array($partner['type']??'lemonad',['lemonad','aff1'],true))return 'webmaster';
     $mode=$partner['account_type']??'webmaster';
     if(!in_array($mode,['webmaster','agency'],true))throw new InvalidArgumentException('Неизвестный тип аккаунта ПП');
     return $mode;
@@ -210,6 +218,7 @@ function partnerApiBase(string $type): string {
 function partnerApiUrl(array $partner): string {
     $type=$partner['type']??'lemonad';
     if($type==='lemonad')return 'https://sendmelead.com/api/v3/lead/add';
+    if($type==='aff1')return AFF1_API.'/lead.create';
     $path=partnerAccountType($partner)==='agency'?'/ext/add.json':'/wm/push.json';
     return partnerApiBase($type).$path;
 }
@@ -235,6 +244,7 @@ function randomCountryIp(string $country): string {
 function partnerIpSnapshot(array $partner,array $route,array $payload): array {
     if(($partner['type']??'lemonad')==='lemonad')return ['ip'=>'','source'=>'not_used','country'=>''];
     if(!empty($payload['ip']))return ['ip'=>$payload['ip'],'source'=>'client','country'=>$route['country']??''];
+    if(($partner['type']??'')==='aff1')return ['ip'=>'','source'=>'not_used','country'=>''];
     if(($route['partner_ip_mode']??'client')==='country_random'){
         $country=$route['country']??'';
         return ['ip'=>randomCountryIp($country),'source'=>'generated','country'=>$country,'database'=>countryIpData()['release']];
@@ -244,10 +254,12 @@ function partnerIpSnapshot(array $partner,array $route,array $payload): array {
 function validatePartnerLead(array $partner,array $route,array $p): void {
     partnerApiUrl($partner);
     if(($partner['type']??'lemonad')==='lemonad')return;
+    if(($partner['type']??'')==='aff1'){aff1ValidateToken($partner['token']??'');aff1Fields($route);return;}
     foreach(partnerRouteFields($partner) as $field)if(!preg_match('/^[1-9][0-9]*$/D',$route[$field]??''))throw new InvalidArgumentException($field==='offer_id'?'Укажите числовой ID оффера':'Для аккаунта вебмастера укажите числовой ID потока');
     if(!filter_var($p['ip']??'',FILTER_VALIDATE_IP,FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE))throw new InvalidArgumentException('ПП требует IP покупателя. Заполните Client IP из источника; IP сервера не подставляется');
 }
 function partnerRequest(array $partner,array $route,array $p,string $base,string $click): array {
+    if(($partner['type']??'')==='aff1')return aff1Request($partner,$route,$p,$click);
     validatePartnerLead($partner,$route,$p);$url=partnerApiUrl($partner);
     if(($partner['type']??'lemonad')==='lemonad')return [$url,json_encode(partnerLeadBody($route,$p,$base,$click),JSON_THROW_ON_ERROR),['Content-Type: application/json','X-Token: '.$partner['token']]];
     // Explicit allowlist: TikTok is allowed; raw IDs and descriptive names stay internal.
@@ -263,6 +275,10 @@ function partnerAcceptedId(array $partner,array $r): string {
     $d=json_decode($r['body'],true,512,JSON_BIGINT_AS_STRING);
     if($r['error']||$r['code']<200||$r['code']>=300||!is_array($d)||!empty($d['error'])||!empty($d['errors']))return '';
     if(($partner['type']??'lemonad')==='lemonad')return ($d['result']??'')==='ok'&&is_string($d['localClickId']??null)?$d['localClickId']:'';
+    if(($partner['type']??'')==='aff1'){
+        $hash=$d['data']['lead_hash']??null;
+        return ($d['status']??'')==='success'&&empty($d['error_code'])&&aff1Hash($hash)?$hash:'';
+    }
     $id=$d['id']??null;
     return ($d['status']??'')==='ok'&&(is_int($id)||is_string($id))&&preg_match('/^[1-9][0-9]*$/D',(string)$id)?(string)$id:'';
 }
@@ -282,11 +298,30 @@ function processLead(string $id,?callable $http=null): void {
             if(!$clickResult['ok']) {stage($id,'binom_review',['message'=>'Клик не подтверждён. ПП не вызывалась. HTTP '.$r['code'],'response'=>seal($r)]);return;}
             bridgeBackground(ownerOf($l['route']));stage($id,'click_ready',['click_id'=>$click,'message'=>'Клик создан','response'=>'']);$l['click_id']=$click;
         }
-        bridgeBackground(ownerOf($l['route']));stage($id,'partner_pending',['message'=>'Отправка в ПП']);
-        [$url,$body,$headers]=partnerRequest($s['partner'],$route,$partnerPayload,$s['base_url'],$l['click_id']);
-        $r=$http($url,$body,$headers);$ref=partnerAcceptedId($s['partner'],$r);$ok=$ref!=='';
         bridgeBackground(ownerOf($l['route']));
-        stage($id,$ok?'sent':'partner_review',['partner_id'=>$ref,'message'=>$ok?'ПП подтвердила приём':'Приём не подтверждён. Сверьте заявку в ПП. HTTP '.$r['code'],'response'=>seal($r)]);
+        $isAff1=($s['partner']['type']??'')==='aff1';
+        if($isAff1&&!aff1Reserve($id,$s['partner']['token'],time())){
+            stage($id,'click_ready',['message'=>'Клик подтверждён. Ожидает свободного лимита AFF1.']);
+            return;
+        }
+        stage($id,'partner_pending',['message'=>'Отправка в ПП']);
+        [$url,$body,$headers]=partnerRequest($s['partner'],$route,$partnerPayload,$s['base_url'],$l['click_id']);
+        try{$r=$http($url,$body,$headers);}
+        catch(Throwable $e){
+            if(!$isAff1)throw $e;
+            $r=['code'=>0,'error'=>'transport','body'=>''];
+        }
+        $ref=partnerAcceptedId($s['partner'],$r);$ok=$ref!=='';
+        $message=$ok?'ПП подтвердила приём':'Приём не подтверждён. Сверьте заявку в ПП. HTTP '.$r['code'];
+        if($isAff1){
+            $diagnostic=aff1Diagnostic($r,json_decode($r['body'],true,16),$s['partner']['token']);
+            aff1Trace('lead.create',$id,$ok?'accepted':'review',$diagnostic);
+            if($diagnostic['code']==='429')aff1Block($s['partner']['token'],time());
+            if(!$ok&&$diagnostic['code']!==null)$message.=' · AFF1 '.$diagnostic['code'];
+            $r=$diagnostic;
+        }
+        bridgeBackground(ownerOf($l['route']));
+        stage($id,$ok?'sent':'partner_review',['partner_id'=>$ref,'message'=>$message,'response'=>seal($r)]);
     } catch(BackgroundDenied $e) {
         $state=sql('SELECT state FROM leads WHERE id=?',[$id])->fetchColumn();
         if(in_array($state,['binom_pending','partner_pending'],true)){
@@ -295,14 +330,16 @@ function processLead(string $id,?callable $http=null): void {
             if($state==='partner_pending'&&!empty($ref))$fields['partner_id']=$ref;
             stage($id,$state==='partner_pending'?'partner_review':'binom_review',$fields);
         }
-    } catch(Throwable $e) { $state=sql('SELECT state FROM leads WHERE id=?',[$id])->fetchColumn(); stage($id,$state==='partner_pending'?'partner_review':'binom_review',['message'=>'Обработка прервана; нужна сверка','response'=>seal(['error'=>$e->getMessage()])]); }
+    } catch(Throwable $e) { $state=sql('SELECT state FROM leads WHERE id=?',[$id])->fetchColumn(); stage($id,$state==='partner_pending'?'partner_review':'binom_review',['message'=>'Обработка прервана; нужна сверка','response'=>seal(['error'=>!empty($isAff1)?get_class($e):$e->getMessage()])]); }
     finally { flock($lock,LOCK_UN);fclose($lock); }
 }
 function worker(bool $once=false): void {
     $lock=fopen(home().'/worker.lock','c');if(!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('Worker already running');
     // A previous process may have died after the remote service accepted its request.
     sql("UPDATE leads SET state=CASE WHEN state='partner_pending' THEN 'partner_review' ELSE 'binom_review' END,message='Процесс прервался. Сверьте результат перед повтором',updated=? WHERE state IN ('binom_pending','partner_pending')",[gmdate('c')]);
-    do {setting('worker_heartbeat',(string)time());$ids=sql("SELECT id FROM leads WHERE state IN ('queued','click_ready') ORDER BY created LIMIT 20")->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick();if(!$once)sleep(2);}while(!$once);
+    do {setting('worker_heartbeat',(string)time());$ids=sql("SELECT l.id FROM leads l WHERE l.state IN ('queued','click_ready')
+            AND NOT EXISTS (SELECT 1 FROM aff1_wait w WHERE w.lead=l.id AND w.next_at>?)
+            ORDER BY l.created LIMIT 20",[time()])->fetchAll(PDO::FETCH_COLUMN);foreach($ids as $id){if(is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))break;$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause'))processLead($id);}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')&&time()-(int)setting('partner_poll_tick')>=10){$dispatch=fopen((getenv('BRIDGE_CONTROL')?:home()).'/dispatch.lock',getenv('BRIDGE_CONTROL')?'r':'c');if(!$dispatch||!flock($dispatch,LOCK_EX))throw new RuntimeException('Cannot acquire dispatch lock');try{if(!is_file((getenv('BRIDGE_CONTROL')?:home()).'/deploy.pause')){setting('partner_poll_tick',(string)time());pollAgencyStatuses();}}catch(Throwable $e){error_log('Bridge status polling: '.get_class($e));}finally{flock($dispatch,LOCK_UN);fclose($dispatch);}setting('worker_heartbeat',(string)time());}googleWorkerTick();tiktokPreviewWorkerTick();tiktokIntakeWorkerTick();if(!$once)sleep(2);}while(!$once);
 }
 function postbackKey(string $rid,array $route): string {
     return hash_hmac('sha256','lemonad-postback|'.$rid.'|'.$route['secret'],file_get_contents(home().'/master.key'));
@@ -324,8 +361,11 @@ function receivePostback(array $a): array {
     if(!preg_match('/^[a-zA-Z0-9_-]{1,200}$/D',$click))throw new InvalidArgumentException('Invalid clickid');
     $map=['new'=>'new','lead'=>'new','approve'=>'approved','approved'=>'approved','confirmed'=>'approved','reject'=>'rejected','rejected'=>'rejected','trash'=>'trash','paid'=>'paid','payout'=>'paid'];
     $provider=clean($a['postback']??'lemonad',30);
-    if(!in_array($provider,['lemonad','skylead','cashfactories','offerstore'],true))throw new InvalidArgumentException('Unknown postback provider');
-    if($provider!=='lemonad')$map=['wait'=>'new','hold'=>'hold','approve'=>'approved','cancel'=>'rejected','trash'=>'trash'];
+    if(!isset(postbackProviders()[$provider]))throw new InvalidArgumentException('Unknown postback provider');
+    if($provider==='aff1'){
+        if(!aff1Hash($partnerLead))throw new InvalidArgumentException('Invalid AFF1 lead hash');
+        $map=['lead_add'=>'new','lead_approve'=>'approved','lead_cancel'=>($a['substatus']??'')==='trashed'?'trash':'rejected'];
+    }elseif($provider!=='lemonad')$map=['wait'=>'new','hold'=>'hold','approve'=>'approved','cancel'=>'rejected','trash'=>'trash'];
     if(!isset($map[$raw]))throw new InvalidArgumentException('Invalid status for selected postback provider');
     $status=$map[$raw];db()->exec('BEGIN IMMEDIATE');
     try{
@@ -341,6 +381,10 @@ function receivePostback(array $a): array {
             }
         }else{$leads=sql('SELECT id FROM leads WHERE route=? AND click_id=?',[$rid,$click])->fetchAll(PDO::FETCH_COLUMN);}
         if(count($leads)!==1){db()->exec('COMMIT');return ['status'=>'ignored','message'=>'No unique matching lead'];}
+        if($provider==='aff1'){
+            $known=sql('SELECT partner_id FROM leads WHERE id=?',[$leads[0]])->fetchColumn();
+            if($known!==''&&$known!==$partnerLead)throw new InvalidArgumentException('Partner lead ID mismatch',409);
+        }
         $out=applyPartnerStatus($leads[0],$status,$partnerLead);db()->exec('COMMIT');return $out;
     }catch(Throwable $e){db()->exec('ROLLBACK');throw $e;}
 }
@@ -350,10 +394,14 @@ function postback(): never {
     catch(InvalidArgumentException $e){$code=in_array($e->getCode(),[401,409])?$e->getCode():400;jsonReply(['status'=>'error','message'=>$e->getMessage()],$code);}
     catch(Throwable $e){error_log('Bridge postback: '.get_class($e));jsonReply(['status'=>'error','message'=>'Temporary error'],503);}
 }
-function postbackProviders(): array {return ['lemonad'=>'Lemonad','skylead'=>'Skylead','cashfactories'=>'Cashfactories','offerstore'=>'Offerstore'];}
+function postbackProviders(): array {return ['lemonad'=>'Lemonad','skylead'=>'Skylead','cashfactories'=>'Cashfactories','offerstore'=>'Offerstore','aff1'=>'AFF1'];}
 function partnerPostbackUrl(string $pid,string $provider): string {
     if(!isset(postbackProviders()[$provider]))throw new InvalidArgumentException('Неизвестная партнёрка');
-    $tail=$provider==='lemonad'?'&clickid={clickid}&status={status}&leadid={leadid}':'&clickid={subid}&status={stage}&leadid={id}';
+    $tail=match($provider){
+        'lemonad'=>'&clickid={clickid}&status={status}&leadid={leadid}',
+        'aff1'=>'&clickid={clickid}&status={type}&substatus={substatus}&leadid={lead_hash}',
+        default=>'&clickid={subid}&status={stage}&leadid={id}',
+    };
     return setting('base_url').'/action.php?postback='.$provider.'&partner='.rawurlencode($pid).'&key='.partnerPostbackKey($pid).$tail;
 }
 function postbackGuide(string $pid): void {
@@ -364,11 +412,13 @@ function postbackGuide(string $pid): void {
     foreach(postbackProviders() as $value=>$label)echo '<option value="'.h($value).'" '.($value===$provider?'selected':'').'>'.h($label).'</option>';
     echo '</select></label><button class="secondary">Применить</button></form><p class="muted">Выбор меняет формат обратной ссылки и инструкцию. API отправки выбирается отдельно в поле «Партнёрка для отправки».</p>';
     if($provider==='lemonad')echo '<p>Добавьте GET-URL один раз в Lemonad → Global postback and API. Он обслуживает все связки этой записи партнёрки. Существующий постбэк в Binom сохраните.</p>';
+    elseif($provider==='aff1')echo '<p>Bridge проверяет статусы принятых заказов по API AFF1. Для быстрых обновлений добавьте этот GET-адрес отдельным постбэком в «Инструменты → Потоки» в AFF1 и выберите события создания, подтверждения и отмены. Сохраните действующий постбэк Binom.</p>';
     else echo '<p>В '.h(postbackProviders()[$provider]).' вставьте GET-URL в глобальный «Постбек» либо в поле «Постбек» потока. Отметьте все пять галочек: Ожидает, Холд, Принят, Отмена, Треш.</p><p><strong>Поточный постбэк имеет приоритет над глобальным.</strong> Если в потоке уже стоит ссылка Binom, не заменяйте её без настройки отдельной доставки в Binom: мост сам конверсии в трекер не отправляет. Уточните возможность нескольких адресов у ПП. Для одного аккаунта используйте одну запись партнёрки в мосте и её ссылку во всех нужных потоках.</p>';
     echo '<pre id="partner-postback">'.h($url).'</pre><button type="button" data-copy="partner-postback">Скопировать URL постбэка</button>';
     if($provider==='lemonad')echo '<p>Включите все пять статусов и задайте им значения:</p><table><tr><th>Статус Lemonad</th><th>Значение</th></tr><tr><td>Новый лид</td><td>new</td></tr><tr><td>Подтверждён</td><td>approved</td></tr><tr><td>Отклонён</td><td>rejected</td></tr><tr><td>Треш</td><td>trash</td></tr><tr><td>Оплачен</td><td>paid</td></tr></table>';
+    elseif($provider==='aff1')echo '<p>Оставьте макросы <code>{clickid}</code>, <code>{type}</code>, <code>{substatus}</code> и <code>{lead_hash}</code> без изменений. <a href="https://help.aff1.com/knowledge-base/postback/" target="_blank" rel="noopener noreferrer">Документация постбэков AFF1</a>.</p>';
     else echo '<p>Макросы оставьте без изменений: <code>{subid}</code> — исходный clickid Binom, <code>{stage}</code> — статус, <code>{id}</code> — ID заказа ПП. При отправке лида в ПП в subid должен попасть clickid Binom. Чужие лиды, которых нет в мосте, не появятся в таблице от одного постбэка.</p><table><tr><th>В партнёрке</th><th>{stage}</th><th>В таблице</th></tr><tr><td>Ожидает</td><td>wait</td><td>new</td></tr><tr><td>Холд</td><td>hold</td><td>hold</td></tr><tr><td>Принят</td><td>approve</td><td>approved</td></tr><tr><td>Отмена</td><td>cancel</td><td>rejected</td></tr><tr><td>Треш</td><td>trash</td><td>trash</td></tr></table><p>Холд не является апрувом. Если используете hold в Signal postback TikTok, настройте для него отдельное сопоставление. Макросы paid/currency для обновления статуса в Sheets не нужны.</p><p><a href="https://my.skylead.biz/help/wm.php#postback" target="_blank" rel="noopener noreferrer">Документация общего формата Skylead</a> · <a href="https://my.skylead.biz/help/api.php" target="_blank" rel="noopener noreferrer">API Skylead</a>. Для Cashfactories используется тот же формат постбэка. <a href="https://offer.store/help/wm.php#postback" target="_blank" rel="noopener noreferrer">Постбэки Offerstore</a> · <a href="https://offer.store/help/api.php" target="_blank" rel="noopener noreferrer">API Offerstore</a>.</p>';
-    echo '<p>Постбэки по лидам, которых нет в мосте, игнорируются с ответом 200 OK. Поиск учитывает аккаунт ПП на момент отправки заявки. Неоднозначные совпадения сохраняются для проверки администратором. Ключ даёт право передавать статусы этого аккаунта: не публикуйте ссылку. Изменение кампаний и ключей связок не меняет этот URL. Старые ссылки постбэков отдельных связок также работают.</p><p>Используйте текущий Apps Script из раздела «Подключение» и выполните «Подготовить и проверить». Он добавит <code>TikTok Lead Status</code> и <code>Partner Status Updated</code>. Статусы уже отправленных заявок проверяются пакетами по 100 строк за запуск на лист; новые лиды повторно не отправляются.</p><p>В TikTok Signal postback сопоставьте Lead status → TikTok Lead Status и настройте события для этих значений. Пока постбэк не получен, статус пустой. SENT означает только приём заявки. Старые статусы появятся после повторной отправки постбэка из ПП.</p><p class="muted">Повтор одинакового текущего статуса ничего не меняет. Запоздалые new/hold не отменяют решение; paid — окончательный статус. Для approved/rejected/trash применяется последний полученный статус, так как ПП не передаёт время события в этом шаблоне.</p><p id="copy-status" role="status" aria-live="polite"></p></div>';
+    echo '<p>Постбэки по лидам, которых нет в мосте, игнорируются с ответом 200 OK. Поиск учитывает аккаунт ПП на момент отправки заявки. Неоднозначные совпадения сохраняются для проверки администратором. Ключ даёт право передавать статусы этого аккаунта: не публикуйте ссылку. Изменение кампаний и ключей связок не меняет этот URL. Старые ссылки постбэков отдельных связок также работают.</p><p>Используйте текущий Apps Script из раздела «Подключение» и выполните «Подготовить и проверить». Он добавит <code>TikTok Lead Status</code> и <code>Partner Status Updated</code>. Статусы уже отправленных заявок проверяются пакетами по 100 строк за запуск на лист; новые лиды повторно не отправляются.</p><p>В TikTok Signal postback сопоставьте Lead status → TikTok Lead Status и настройте события для этих значений. До первого обновления от партнёрки статус пустой. SENT означает только приём заявки. Старые статусы появятся после повторной отправки постбэка из ПП.</p><p class="muted">Повтор одинакового текущего статуса ничего не меняет. Запоздалые new/hold не отменяют решение; paid — окончательный статус. Для approved/rejected/trash применяется последний полученный статус, так как ПП не передаёт время события в этом шаблоне.</p><p id="copy-status" role="status" aria-live="polite"></p></div>';
 }
 
 function jsonReply(array $a,int $code=200): never { http_response_code($code);header('Content-Type: application/json; charset=utf-8');echo json_encode($a,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);exit; }
@@ -484,15 +534,21 @@ function mutate(): void {
             $v['version']=required($_POST,'version');if(!in_array($v['version'],['v1','v2']))throw new InvalidArgumentException('Invalid version');
             $v['click_url']=publicUrl(required($_POST,'click_url',1500));if(parse_url($v['click_url'],PHP_URL_QUERY))throw new InvalidArgumentException('Click URL укажите без параметров');
             $v['api_key']=clean($_POST['api_key']??'',500)?:($old['api_key']??'');if(!$v['api_key'])throw new InvalidArgumentException('Введите API key');
-        }elseif($kind==='partner'){$v['type']=clean($_POST['type']??($old['type']??'lemonad'));if(!isset(postbackProviders()[$v['type']]))throw new InvalidArgumentException('Неизвестная партнёрка');if($old&&$v['type']!==($old['type']??'lemonad'))throw new InvalidArgumentException('Для другой ПП создайте новую запись аккаунта');$v['account_type']=partnerAccountType(['type'=>$v['type'],'account_type'=>clean($_POST['account_type']??($old['account_type']??'webmaster'))]);$v['token']=clean($_POST['token']??'',500)?:($old['token']??'');if(!$v['token'])throw new InvalidArgumentException('Введите токен ПП');}
+        }elseif($kind==='partner'){$v['type']=clean($_POST['type']??($old['type']??'lemonad'));if(!isset(postbackProviders()[$v['type']]))throw new InvalidArgumentException('Неизвестная партнёрка');if($old&&$v['type']!==($old['type']??'lemonad'))throw new InvalidArgumentException('Для другой ПП создайте новую запись аккаунта');$v['account_type']=partnerAccountType(['type'=>$v['type'],'account_type'=>clean($_POST['account_type']??($old['account_type']??'webmaster'))]);$v['token']=clean($_POST['token']??'',500)?:($old['token']??'');if(!$v['token'])throw new InvalidArgumentException('Введите токен ПП');if($v['type']==='aff1')aff1ValidateToken($v['token']);}
         else {
             $v['buyer']=buyerLogin($owner);$v['dedupe_buyer']=$old['dedupe_buyer']??$old['buyer']??$v['buyer'];
             $v['tracker']=required($_POST,'tracker');$v['partner']=required($_POST,'partner');$t=uiEntity($v['tracker'],'tracker');uiEntity($v['partner'],'partner');
             if(ownerOf($v['tracker'])!==$owner||ownerOf($v['partner'])!==$owner)throw new InvalidArgumentException('Связка, трекер и аккаунт ПП должны принадлежать одному пользователю');
-            $v['campaign_key']=required($_POST,'campaign_key');$v['offer_id']=required($_POST,'offer_id');$v['active']=isset($_POST['active']);$v['partner_meta_mode']=clean($_POST['partner_meta_mode']??($old['partner_meta_mode']??'legacy'));if(!in_array($v['partner_meta_mode'],['legacy','ids','all','tiktok_ids'],true))throw new InvalidArgumentException('Некорректный режим меток ПП');
-            $pp=uiEntity($v['partner'],'partner');foreach(['flow_id','country','currency'] as $field)$v[$field]=clean($_POST[$field]??($old[$field]??''),40);if(($pp['type']??'lemonad')!=='lemonad'){foreach(partnerRouteFields($pp) as $field)if(!preg_match('/^[1-9][0-9]*$/D',$v[$field]))throw new InvalidArgumentException('Укажите числовые ID оффера и потока');foreach(['country'=>2,'currency'=>3] as $field=>$len){$v[$field]=strtoupper($v[$field]);if($v[$field]!==''&&!preg_match('/^[A-Z]{'.$len.'}$/D',$v[$field]))throw new InvalidArgumentException('Некорректный '.$field);}}
-            $v['partner_ip_mode']=clean($_POST['partner_ip_mode']??($old['partner_ip_mode']??'client'));if(!in_array($v['partner_ip_mode'],['client','country_random'],true))throw new InvalidArgumentException('Некорректный режим IP');if(($pp['type']??'lemonad')==='lemonad')$v['partner_ip_mode']='client';if($v['partner_ip_mode']==='country_random'){if(empty(countryIpData()['countries'][$v['country']]))throw new InvalidArgumentException('Выберите страну для генерации IP');}
-            if(($pp['type']??'lemonad')==='lemonad'){$v['partner_ip_mode']='client';foreach(['flow_id','country','currency'] as $field)$v[$field]='';}
+            $pp=uiEntity($v['partner'],'partner');$partnerType=$pp['type']??'lemonad';
+            $v['campaign_key']=required($_POST,'campaign_key');$v['offer_id']=$partnerType==='aff1'?'':required($_POST,'offer_id');$v['active']=isset($_POST['active']);$v['partner_meta_mode']=clean($_POST['partner_meta_mode']??($old['partner_meta_mode']??'legacy'));if(!in_array($v['partner_meta_mode'],['legacy','ids','all','tiktok_ids'],true))throw new InvalidArgumentException('Некорректный режим меток ПП');
+            foreach(['flow_id','country','currency'] as $field)$v[$field]=clean($_POST[$field]??($old[$field]??''),40);
+            if($partnerType==='aff1'){
+                foreach(['aff1_target','aff1_flow','aff1_country'] as $field)$v[$field]=clean($_POST[$field]??($old[$field]??''),40);
+                $v['aff1_country']=strtoupper($v['aff1_country']);
+                aff1Fields($v);
+            }elseif($partnerType!=='lemonad'){foreach(partnerRouteFields($pp) as $field)if(!preg_match('/^[1-9][0-9]*$/D',$v[$field]))throw new InvalidArgumentException('Укажите числовые ID оффера и потока');foreach(['country'=>2,'currency'=>3] as $field=>$len){$v[$field]=strtoupper($v[$field]);if($v[$field]!==''&&!preg_match('/^[A-Z]{'.$len.'}$/D',$v[$field]))throw new InvalidArgumentException('Некорректный '.$field);}}
+            $v['partner_ip_mode']=in_array($partnerType,['lemonad','aff1'],true)?'client':clean($_POST['partner_ip_mode']??($old['partner_ip_mode']??'client'));if(!in_array($v['partner_ip_mode'],['client','country_random'],true))throw new InvalidArgumentException('Некорректный режим IP');if(($pp['type']??'lemonad')==='lemonad')$v['partner_ip_mode']='client';if($v['partner_ip_mode']==='country_random'){if(empty(countryIpData()['countries'][$v['country']]))throw new InvalidArgumentException('Выберите страну для генерации IP');}
+            if(in_array($partnerType,['lemonad','aff1'],true))foreach(['flow_id','country','currency'] as $field)$v[$field]='';
             if(partnerAccountType($pp)==='agency')$v['flow_id']='';
             $v['secret']=$old['secret']??bin2hex(random_bytes(32));[$v['tokens'],$v['token_slots']]=parseMapping($_POST,$t['version']);
         }
@@ -568,6 +624,7 @@ HTML;
     <p>В Binom подготовьте кампанию и выберите нужный Traffic Source. В мосте откройте <a href="?page=route">Связки</a> → Добавить, выберите трекер и партнёрку. Вставьте <strong>ключ кампании Binom</strong> — значение параметра <code>key</code> в ссылке кампании — и <strong>API Offer ID Lemonad</strong> из настроек интеграции оффера или полученный у менеджера. Число в названии оффера не заменяет API Offer ID.</p>
     <p>Раскройте «Сопоставление меток с Binom» и укажите точные названия <strong>Parameter</strong> из Traffic Source для Campaign ID, Ad Group ID, Ad ID и Lead ID. Порядок токенов может быть любым. Placeholder и Name сюда не копируются. Сохраните связку и включите «Связка активна», когда она готова к отправке.</p>
     <p>При необходимости раскройте «Проверка трекера»: кнопка создаст один технический клик, но не отправит заявку в ПП.</p>
+    <p>Для AFF1 создайте аккаунт в «Партнёрки», укажите API-ключ и выберите его в связке. Укажите хеш цели или потока из вкладки API в AFF1. Код страны возьмите из настроек цели. Статусы загружаются в Bridge по API и синхронизируются с подключённым листом.</p>
     <h3>5. Подключите Google-таблицу</h3><p>Откройте «Подключение», подключите Google и выберите таблицу, лист и связку. Нажмите «Подготовить подключение». Служебные колонки появятся автоматически; отправка останется на паузе.</p><details><summary>Прежний способ через Apps Script</summary>
     <p>Form ID необязателен. Его можно не подключать в TikTok. Точное значение сохраняется, повреждённое исключается с предупреждением без блокировки лида. Отдельная текстовая колонка для подключения не требуется.</p>
     <ol><li>В карточке связки найдите «Подключение таблицы». Создайте таблицу, скопируйте шапку и вставьте в A1. Обязательны <code>Lead ID</code> (либо <code>TikTok Lead ID</code>) и <code>Phone</code>; имя — <code>Name</code>. Метки — <code>Campaign ID</code>, <code>Ad Group ID</code>, <code>Ad ID</code>, <code>Advertiser ID</code>, <code>Form ID text</code>.</li>
@@ -590,6 +647,7 @@ HTML;
     <section id="help-api" hidden>
       <h3>Подготовьте связку</h3>
       <p>В «Трекеры» сохраните Click URL и API key Binom. В «Партнёрки» подключите аккаунт и настройте постбэк по инструкции в его карточке. В «Связки» укажите название, трекер, партнёрку, ключ кампании Binom и API ID оффера. Отметьте «Связка активна» и сохраните. Для прямого источника таблица и Apps Script не нужны.</p>
+      <p>Для AFF1 в «Партнёрки» укажите API-ключ. В связке заполните хеш цели или потока из вкладки API в AFF1. Код страны возьмите из настроек цели. AFF1 принимает лиды из форм без Client IP. Статусы доступны в журнале лидов.</p>
       <h3>Подключите кабинеты и формы</h3>
       <ol>
         <li>Администратор сохраняет App ID и App Secret в «Настройки → Приложение TikTok». В разделе «TikTok» нажмите «Подключить TikTok» и подтвердите доступ к кабинетам.</li>
@@ -778,8 +836,16 @@ function panel(): void {
             if($compactRoute){echo '<div class="card"><h2>'.h($v['name']).'</h2><p>'.(!empty($v['active'])?'Связка активна':'Связка выключена. Раскройте «Параметры связки», включите её и сохраните перед запуском таблицы.').'</p><a href="?page=route">← Все связки</a></div><div class="card">';googleRouteControls($edit);echo '</div>';manualImportCard($edit,$v);echo '<div class="card"><h2>TikTok API</h2><a href="?page=tiktok&amp;intake_route='.rawurlencode($edit).'#tiktok-intake">Подключить форму к этой связке →</a></div><details class="card" id="route-settings"'.(($_POST['op']??'')==='save'?' open':'').'><summary>Параметры связки</summary>';}
             echo '<div class="card"><h2>'.($edit?'Редактирование':'Новая запись').'</h2><form method="post">'.csrf().'<input type="hidden" name="op" value="save"><input type="hidden" name="kind" value="'.$page.'"><input type="hidden" name="id" value="'.h($edit).'">';if($page==='route')routePartnerSelect($v['partner']??'');input('name','Название',$v['name']??'');if(isAdmin()){if(!$edit)options('owner','Владелец',accountOptions(),currentUser()['id']);else echo '<p class="muted">Владелец: '.h(accountOptions()[ownerOf($edit)]??'').'</p>';}
             if($page==='tracker'){options('version','Версия',['v1'=>'Binom v1','v2'=>'Binom v2'],$v['version']??'v1');input('click_url','Полный Click URL без параметров (например https://tracker.com/click.php)',$v['click_url']??'','url');input('api_key','API key — оставьте пустым, чтобы сохранить текущий','','password',!$edit);echo '<p class="muted">Для v1: используется clickid из ответа Click API; старый параметр binom_click_id в URL оффера также поддерживается. Для v2: обычно используется /click. Ключ для v1: Settings → API; для v2: API_KEY из Settings → Click API. Проверка связки создаёт технический клик без отправки в ПП.</p>';}
-            elseif($page==='partner'){options('type','Партнёрка для отправки',postbackProviders(),$v['type']??'lemonad');echo '<fieldset data-partner-account style="border:0;padding:0;min-width:0" '.(($v['type']??'lemonad')==='lemonad'?'hidden disabled':'').'>';options('account_type','Тип аккаунта',['webmaster'=>'Вебмастер','agency'=>'Агентство'],partnerAccountType($v));echo '<p class="muted">Выберите тип, выданный вам партнёркой. Вебмастеру нужен ID потока; агентству — только ID оффера. Изменение применяется к новым заявкам всех связок этого аккаунта; уже принятые заявки сохраняют прежние настройки.</p></fieldset>';echo '<p class="muted">Адрес API выбирается автоматически по партнёрке. Сеть существующей записи менять нельзя; тип аккаунта можно изменить выше. Skylead/Cashfactories/Offerstore: токен из профиля; попросите менеджера включить отправку по API.</p>'; input('token','Токен аккаунта — пустое поле сохраняет текущий','','password',!$edit);}
-            else{echo '<p class="muted">Buyer ID определяется автоматически по логину владельца'.($edit?': <strong>'.h(buyerLogin(ownerOf($edit))).'</strong>':' после сохранения').'.</p>';options('tracker','Трекер',uiEntities('tracker'),$v['tracker']??'');echo '<div class="grid">';input('campaign_key','Ключ кампании Binom',$v['campaign_key']??'');input('offer_id','API ID оффера',$v['offer_id']??'');echo '</div>'; $selectedPartner=!empty($v['partner'])?uiEntity($v['partner'],'partner'):[];$selectedType=$selectedPartner['type']??'';
+            elseif($page==='partner'){options('type','Партнёрка для отправки',postbackProviders(),$v['type']??'lemonad');echo '<fieldset data-partner-account style="border:0;padding:0;min-width:0" '.(in_array($v['type']??'lemonad',['lemonad','aff1'],true)?'hidden disabled':'').'>';options('account_type','Тип аккаунта',['webmaster'=>'Вебмастер','agency'=>'Агентство'],partnerAccountType($v));echo '<p class="muted">Выберите тип, выданный вам партнёркой. Вебмастеру нужен ID потока; агентству — только ID оффера. Изменение применяется к новым заявкам всех связок этого аккаунта; уже принятые заявки сохраняют прежние настройки.</p></fieldset>';echo '<p class="muted">Адрес API выбирается автоматически по партнёрке. Сеть существующей записи менять нельзя; тип аккаунта можно изменить выше. Skylead/Cashfactories/Offerstore: токен из профиля; попросите менеджера включить отправку по API. AFF1: ключ из «Инструменты → Документация по API».</p>'; input('token','Токен аккаунта — пустое поле сохраняет текущий','','password',!$edit);}
+            else{echo '<p class="muted">Buyer ID определяется автоматически по логину владельца'.($edit?': <strong>'.h(buyerLogin(ownerOf($edit))).'</strong>':' после сохранения').'.</p>';options('tracker','Трекер',uiEntities('tracker'),$v['tracker']??'');echo '<div class="grid">';input('campaign_key','Ключ кампании Binom',$v['campaign_key']??'');
+                $selectedPartner=!empty($v['partner'])?uiEntity($v['partner'],'partner'):[];$selectedType=$selectedPartner['type']??'';
+                echo '<fieldset data-route-offer style="border:0;padding:0;min-width:0" '.($selectedType==='aff1'?'hidden disabled':'').'>';
+                input('offer_id','API ID оффера',$v['offer_id']??'');echo '</fieldset></div>';
+                echo '<fieldset data-route-provider="aff1" style="border:0;padding:0;min-width:0" '.($selectedType==='aff1'?'':'hidden disabled').'><div class="grid">';
+                input('aff1_target','Хеш цели AFF1',$v['aff1_target']??'','text',false);
+                input('aff1_flow','Хеш потока AFF1',$v['aff1_flow']??'','text',false);
+                input('aff1_country','Двухбуквенный код страны AFF1',$v['aff1_country']??'','text',false);
+                echo '</div><p class="muted">Укажите один хеш из вкладки API в AFF1. Для цели с несколькими странами выберите страну из её настроек.</p></fieldset>';
                 echo '<fieldset data-route-provider="sky" style="border:0;padding:0;min-width:0" '.(!in_array($selectedType,['skylead','cashfactories','offerstore'],true)?'hidden disabled':'').'><div class="grid">';
                 echo '<fieldset data-webmaster-flow style="border:0;padding:0;min-width:0" '.(partnerAccountType($selectedPartner)==='agency'?'hidden disabled':'').'>';input('flow_id','ID потока',$v['flow_id']??'','text',true);echo '</fieldset>';options('partner_ip_mode','IP для партнёрки',['client'=>'Только реальный IP из таблицы','country_random'=>'Случайный IP страны, если реального нет'],$v['partner_ip_mode']??'client');options('country','Страна покупателя',countryOptions($v['country']??''),$v['country']??'',false);input('currency','Валюта ISO (например ZAR)',$v['currency']??'','text',false);
                 echo '</div><p class="muted">Click ID Binom передаётся в subid. Источник tiktok сохраняется. ID заявки/рекламы и баер передаются через стабильные непрозрачные метки; исходные ID и названия не передаются. Агентство получает непрозрачный extu для сопоставления статусов. Случайный IP используется при отсутствии реального и фиксируется при приёме заявки. Геобазы ПП могут отличаться. <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>.</p></fieldset>';
@@ -874,7 +940,7 @@ function panel(): void {
     helpDialog.addEventListener('click',function(event){if(event.target!==helpDialog)return;var box=helpDialog.getBoundingClientRect();if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)helpDialog.close();});
     var partnerType=document.getElementById('field_type'),partnerAccount=document.querySelector('[data-partner-account]');if(partnerType&&partnerAccount){var updateAccount=function(){var show=['skylead','cashfactories','offerstore'].includes(partnerType.value);partnerAccount.hidden=!show;partnerAccount.disabled=!show;};partnerType.addEventListener('change',updateAccount);updateAccount();}
     var routePartner=document.querySelector('[data-route-partner]');
-    if(routePartner){var updatePartnerFields=function(){var selected=routePartner.options[routePartner.selectedIndex];var type=selected?selected.dataset.provider:'';document.querySelectorAll('[data-route-provider]').forEach(function(group){var show=group.dataset.routeProvider===(['skylead','cashfactories','offerstore'].includes(type)?'sky':type);group.hidden=!show;group.disabled=!show;});var flow=document.querySelector('[data-webmaster-flow]');if(flow){var needFlow=(['skylead','cashfactories','offerstore'].includes(type))&&selected.dataset.accountType!=='agency';flow.hidden=!needFlow;flow.disabled=!needFlow;}var country=document.getElementById('field_country'),mode=document.getElementById('field_partner_ip_mode');if(country&&mode)country.required=(['skylead','cashfactories','offerstore'].includes(type))&&mode.value==='country_random';};routePartner.addEventListener('change',updatePartnerFields);var routeIp=document.getElementById('field_partner_ip_mode');if(routeIp)routeIp.addEventListener('change',updatePartnerFields);updatePartnerFields();}
+    if(routePartner){var updatePartnerFields=function(){var selected=routePartner.options[routePartner.selectedIndex];var type=selected?selected.dataset.provider:'';var offer=document.querySelector('[data-route-offer]');if(offer){offer.hidden=type==='aff1';offer.disabled=offer.hidden;}document.querySelectorAll('[data-route-provider]').forEach(function(group){var show=group.dataset.routeProvider===(['skylead','cashfactories','offerstore'].includes(type)?'sky':type);group.hidden=!show;group.disabled=!show;});var flow=document.querySelector('[data-webmaster-flow]');if(flow){var needFlow=(['skylead','cashfactories','offerstore'].includes(type))&&selected.dataset.accountType!=='agency';flow.hidden=!needFlow;flow.disabled=!needFlow;}var country=document.getElementById('field_country'),mode=document.getElementById('field_partner_ip_mode');if(country&&mode)country.required=(['skylead','cashfactories','offerstore'].includes(type))&&mode.value==='country_random';};routePartner.addEventListener('change',updatePartnerFields);var routeIp=document.getElementById('field_partner_ip_mode');if(routeIp)routeIp.addEventListener('change',updatePartnerFields);updatePartnerFields();}
     document.querySelectorAll('[data-postback-provider]').forEach(function(select){select.addEventListener('change',function(){select.form.requestSubmit();});});
     document.querySelectorAll('[data-user-filter]').forEach(function(select){select.addEventListener('change',function(){select.form.requestSubmit();});});
     function feedback(button,label,success){

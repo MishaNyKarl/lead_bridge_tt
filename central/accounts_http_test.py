@@ -181,6 +181,19 @@ try:
   assert_ok('value="AGENCY_ROUTE"' in page and 'hidden disabled' in page and 'Укажите числовые ID' not in page,'agency route accepts no flow '+provider)
   assert_ok('value="agency" selected' in a.req('?page=partner&edit='+pid)[1],'empty token retains credentials '+provider)
 
+ a.post(op='save',kind='partner',name='AFF1_FIXTURE',type='aff1',token='AFF1FixtureKey')
+ pid=conn.execute("SELECT id FROM entities WHERE kind='partner' AND owner='buyer_a' ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+ page=a.req('?page=partner&edit='+pid)[1]
+ assert_ok('value="aff1" selected' in page and 'status={type}&amp;substatus={substatus}&amp;leadid={lead_hash}' in page
+           and 'AFF1FixtureKey' not in page,'AFF1 account saves securely and displays the documented postback')
+ a.post(op='save',kind='tracker',name='AFF1_TRACKER_FIXTURE',version='v2',click_url='https://example.invalid/click',api_key='test')
+ tid=conn.execute("SELECT id FROM entities WHERE kind='tracker' AND owner='buyer_a' ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+ data=dict(op='save',kind='route',name='AFF1_ROUTE_FIXTURE',tracker=tid,partner=pid,campaign_key='key',aff1_flow='AAAA0001',aff1_country='za')
+ page=a.post(**data)[1]
+ assert_ok('value="AFF1_ROUTE_FIXTURE"' in page and 'name="aff1_country" value="ZA"' in page,'AFF1 route saves with a flow hash and no numeric offer ID')
+ assert_ok('Укажите один хеш AFF1' in a.post(**dict(data,aff1_target='AAAA0002'))[1],'AFF1 route rejects conflicting destination hashes')
+ assert_ok(b.req('?page=partner&edit='+pid)[0]==404,'AFF1 account is owner scoped')
+
  # Announcements are admin-published, acknowledged per user and version, never by viewing.
  banner='id="script-update-notice"'
  assert_ok('Уведомить об обновлении Apps Script' in admin.req('?page=settings')[1],'admin has script announcement controls')
